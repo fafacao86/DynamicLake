@@ -11,6 +11,7 @@ use crate::ivm::normalize::{
 };
 use crate::ivm::plan_utils::project_plan;
 
+use super::output::output_columns_without_row_id;
 use super::{OjvInputId, OjvJoinNode, OjvJoinTree, OjvMultiJoin, input_row_id_name};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -39,13 +40,18 @@ impl PrimaryDeltaPlanner {
         }
         let plan = left_deepen_main_path(plan)?;
 
-        let mut exprs = plan
-            .schema()
-            .columns()
-            .into_iter()
-            .filter(|column| column.name != ROW_ID_COLUMN)
-            .map(Expr::Column)
-            .collect::<Vec<_>>();
+        // Primary delta output:
+        //
+        // rewritten input 0 row-id -----> __ivm_input_0_row_id --\
+        //                                                           \
+        // rewritten input 1 row-id -----> __ivm_input_1_row_id -----+--> sha1
+        //                                                                 |
+        //                                                                 v
+        //                                                         __ivm_row_id
+        //
+        // Input ids come from OjvAnalysis, so OJV tree rotations do not
+        // change which persisted column belongs to which logical input.
+        let mut exprs = output_columns_without_row_id(&plan);
         let mut input_row_ids = Vec::with_capacity(multi_join.inputs.len());
         for input_id in multi_join.inputs.keys() {
             let input = rewritten_inputs
@@ -430,7 +436,7 @@ mod tests {
                  LEFT JOIN (b LEFT JOIN c ON b_id = c_id) ON a_id = b_id",
             )
             .await?;
-        let normalized = IvmNormalizer::default()
+        let normalized = IvmNormalizer
             .normalize(plan, &dynamic_lake_format::LakeFormatRegistry::new())
             .await?;
         let analysis = OjvAnalyzer.analyze(&normalized.plan)?;
@@ -475,7 +481,7 @@ mod tests {
                  LEFT JOIN (b LEFT JOIN c ON b_id = c_id) ON a_id = c_id",
             )
             .await?;
-        let normalized = IvmNormalizer::default()
+        let normalized = IvmNormalizer
             .normalize(plan, &dynamic_lake_format::LakeFormatRegistry::new())
             .await?;
         let analysis = OjvAnalyzer.analyze(&normalized.plan)?;
@@ -540,7 +546,7 @@ mod tests {
                  LEFT JOIN (b LEFT JOIN c ON b_id = c_id) ON a_id = b_id",
             )
             .await?;
-        let normalized = IvmNormalizer::default()
+        let normalized = IvmNormalizer
             .normalize(plan, &dynamic_lake_format::LakeFormatRegistry::new())
             .await?;
         let analysis = OjvAnalyzer.analyze(&normalized.plan)?;
@@ -603,7 +609,7 @@ mod tests {
             .state()
             .create_logical_plan("SELECT a_id, b_id FROM a LEFT JOIN b ON a_id = b_id")
             .await?;
-        let normalized = IvmNormalizer::default()
+        let normalized = IvmNormalizer
             .normalize(plan, &dynamic_lake_format::LakeFormatRegistry::new())
             .await
             .expect("normalize left join");

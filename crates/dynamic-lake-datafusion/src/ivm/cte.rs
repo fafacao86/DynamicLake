@@ -135,34 +135,33 @@ impl CteQuery {
     pub fn new(result: LogicalPlan) -> Result<Self> {
         let mut pending = BTreeMap::new();
         result.apply(|node| {
-            if let LogicalPlan::Extension(extension) = node {
-                if let Some(marker) = extension.node.as_any().downcast_ref::<CteMarkerNode>() {
-                    if pending.contains_key(&marker.id) {
-                        return Ok(TreeNodeRecursion::Continue);
-                    }
-                    let producer = (*marker.input).clone();
-                    let mut dependencies = BTreeSet::new();
-                    producer.apply(|inner| {
-                        if let LogicalPlan::Extension(inner_extension) = inner {
-                            if let Some(dependency) = inner_extension
-                                .node
-                                .as_any()
-                                .downcast_ref::<CteMarkerNode>()
-                            {
-                                dependencies.insert(dependency.id);
-                            }
-                        }
-                        Ok(TreeNodeRecursion::Continue)
-                    })?;
-                    pending.insert(
-                        marker.id,
-                        CteDefinition {
-                            id: marker.id,
-                            producer,
-                            dependencies,
-                        },
-                    );
+            if let LogicalPlan::Extension(extension) = node
+                && let Some(marker) = extension.node.as_any().downcast_ref::<CteMarkerNode>()
+            {
+                if pending.contains_key(&marker.id) {
+                    return Ok(TreeNodeRecursion::Continue);
                 }
+                let producer = (*marker.input).clone();
+                let mut dependencies = BTreeSet::new();
+                producer.apply(|inner| {
+                    if let LogicalPlan::Extension(inner_extension) = inner
+                        && let Some(dependency) = inner_extension
+                            .node
+                            .as_any()
+                            .downcast_ref::<CteMarkerNode>()
+                    {
+                        dependencies.insert(dependency.id);
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+                pending.insert(
+                    marker.id,
+                    CteDefinition {
+                        id: marker.id,
+                        producer,
+                        dependencies,
+                    },
+                );
             }
             Ok(TreeNodeRecursion::Continue)
         })?;

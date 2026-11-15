@@ -7,9 +7,11 @@ use async_trait::async_trait;
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::catalog::Session;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::execution::context::{QueryPlanner, SessionState};
+use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{LogicalPlan, UserDefinedLogicalNode};
 use datafusion::physical_plan::expressions::Column;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -54,12 +56,12 @@ impl QueryPlanner for LakeScanQueryPlanner {
     async fn create_physical_plan(
         &self,
         logical_plan: &LogicalPlan,
-        session_state: &SessionState,
+        session: &dyn Session,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(IvmExtensionPlanner {
             formats: self.formats.clone(),
         })])
-        .create_physical_plan(logical_plan, session_state)
+        .create_physical_plan(logical_plan, session)
         .await
     }
 }
@@ -76,7 +78,8 @@ impl ExtensionPlanner for IvmExtensionPlanner {
         node: &dyn UserDefinedLogicalNode,
         _logical_inputs: &[&LogicalPlan],
         _physical_inputs: &[Arc<dyn ExecutionPlan>],
-        session_state: &SessionState,
+        session: &dyn Session,
+        _planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let Some(scan_node) = node.as_any().downcast_ref::<IvmScanNode>() else {
             return Ok(None);
@@ -88,7 +91,7 @@ impl ExtensionPlanner for IvmExtensionPlanner {
             IvmScanKind::Snapshot(version) => {
                 planner
                     .plan_read(
-                        session_state,
+                        session,
                         ReadPlanRequest {
                             table,
                             snapshot: Some(version),
@@ -103,7 +106,7 @@ impl ExtensionPlanner for IvmExtensionPlanner {
             }
             IvmScanKind::Delta(interval) => {
                 let read = planner
-                    .plan_changes(session_state, ChangeReadPlanRequest { table, interval })
+                    .plan_changes(session, ChangeReadPlanRequest { table, interval })
                     .await
                     .map_err(format_error)?;
                 let source_schema = read.execution.schema();

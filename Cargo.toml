@@ -32,10 +32,10 @@ license = "Apache-2.0"
 # Keep these aligned with third-party/paimon-rust/Cargo.toml. Paimon is the
 # compatibility owner for the first DataFusion execution backend.
 [workspace.dependencies]
-arrow = "58.0"
+arrow = "59.2"
 async-trait = "0.1"
 async-recursion = "1"
-datafusion = "54.0.0"
+datafusion = "55.2.0"
 futures = "0.3"
 object_store = "0.13.2"
 sha1 = "0.10"

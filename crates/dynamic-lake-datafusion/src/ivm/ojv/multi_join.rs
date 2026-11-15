@@ -29,6 +29,13 @@ impl fmt::Display for OjvInputId {
     }
 }
 
+/// Map analysis-time input ids to persisted MV column names.
+///
+/// ```text
+/// OjvInputId(0) --> __ivm_input_0_row_id
+/// OjvInputId(1) --> __ivm_input_1_row_id
+/// OjvInputId(n) --> __ivm_input_n_row_id
+/// ```
 pub fn input_row_id_name(input: OjvInputId) -> String {
     format!("__ivm_input_{}_row_id", input.get())
 }

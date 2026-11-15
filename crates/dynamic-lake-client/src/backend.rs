@@ -12,9 +12,9 @@ use crate::ViewDefinition;
 
 #[async_trait]
 pub trait PipelineClientBackend: Send + Sync {
-    async fn create_views(
+    async fn create_view(
         &self,
-        definitions: Vec<ViewDefinition>,
+        definition: ViewDefinition,
         options: PipelineBuildOptions,
     ) -> PipelineResult<()>;
 

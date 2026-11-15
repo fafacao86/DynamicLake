@@ -50,18 +50,23 @@ impl LinearDeltaHandler {
             .filter(|field| field.name() == ROW_ID_COLUMN)
             .count();
         let mut exprs = Vec::new();
-        for (expr, (_, field)) in projection.expr.iter().zip(projection.schema.iter()) {
+        let mut hidden_names = BTreeSet::new();
+        for (expr, (qualifier, field)) in projection.expr.iter().zip(projection.schema.iter()) {
             if field.name() == ROW_ID_COLUMN && original_row_id_count != 1 {
                 continue;
             }
-            exprs.push(expr.clone());
+            hidden_names.insert(field.name().clone());
+            let output_column = Column::new(qualifier.cloned(), field.name());
+            let expr_is_available = expr
+                .column_refs()
+                .iter()
+                .all(|column| child.schema().has_column(column));
+            if !expr_is_available && child.schema().has_column(&output_column) {
+                exprs.push(Expr::Column(output_column));
+            } else {
+                exprs.push(expr.clone());
+            }
         }
-        let mut hidden_names = projection
-            .schema
-            .fields()
-            .iter()
-            .map(|field| field.name().clone())
-            .collect::<BTreeSet<_>>();
         for (qualifier, field) in child.schema().iter() {
             if field.name().starts_with("__ivm_")
                 && !(field.name() == ROW_ID_COLUMN && original_row_id_count == 1)

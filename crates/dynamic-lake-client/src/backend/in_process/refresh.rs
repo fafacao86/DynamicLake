@@ -13,8 +13,7 @@ use dynamic_lake_core::{
 };
 use dynamic_lake_datafusion::ivm::cte::{CteQuery, CteQueryExecutor, collect_with_peak};
 use dynamic_lake_datafusion::ivm::{
-    IvmPlanSignatureGenerator, IvmRefreshContext, IvmSnapshotPlanner,
-    normalize::materialized_view_plan, plan_incremental_view,
+    IvmPlanSignatureGenerator, IvmRefreshContext, IvmSnapshotPlanner, plan_incremental_view,
 };
 use dynamic_lake_format::LakeFormatRegistry;
 use tracing::info;
@@ -200,9 +199,7 @@ impl RefreshEngine {
         } else {
             node.query.clone()
         };
-        let logical = materialized_view_plan(query)
-            .map_err(|error| PipelineError::Invalid(error.to_string()))?;
-        let execution = self.create_physical_plan(&logical).await?;
+        let execution = self.create_physical_plan(&query).await?;
         let advanced = view_streams
             .values()
             .map(|stream| {

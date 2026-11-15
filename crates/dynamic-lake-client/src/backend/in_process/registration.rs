@@ -5,7 +5,7 @@ use dynamic_lake_core::{
     GraphOperations, MaterializedViewDefinition, PipelineBuildOptions, PipelineError,
     PipelineResult,
 };
-use dynamic_lake_datafusion::ivm::{canonical_view_id, normalize::materialized_view_schema};
+use dynamic_lake_datafusion::ivm::canonical_view_id;
 
 use crate::ViewDefinition;
 
@@ -94,11 +94,11 @@ impl InProcessPipelineClient {
         Ok(())
     }
 
-    /// TODO: incrementally update MV graph
+    /// TODO: incrementally update MV graph data structure
     /// here we reconstruct the whole graph for simplicity
-    pub(super) async fn create_views_impl(
+    pub(super) async fn create_view_impl(
         &self,
-        definitions: Vec<ViewDefinition>,
+        definition: ViewDefinition,
         options: PipelineBuildOptions,
     ) -> PipelineResult<()> {
         let existing = self.stored_definitions().await?;
@@ -106,15 +106,13 @@ impl InProcessPipelineClient {
             .iter()
             .map(|definition| definition.node_id.clone())
             .collect::<BTreeSet<_>>();
-        let mut new_ids = BTreeSet::new();
-        for definition in &definitions {
-            let id = canonical_view_id(&definition.name, &options)?;
-            if existing_ids.contains(&id) || !new_ids.insert(id.clone()) {
-                return Err(PipelineError::Invalid(format!(
-                    "materialized view `{id}` already exists"
-                )));
-            }
+        let id = canonical_view_id(&definition.name, &options)?;
+        if existing_ids.contains(&id) {
+            return Err(PipelineError::Invalid(format!(
+                "materialized view `{id}` already exists"
+            )));
         }
+        let new_ids = BTreeSet::from([id.clone()]);
         let all_definitions = existing
             .iter()
             .map(|definition| {
@@ -126,26 +124,17 @@ impl InProcessPipelineClient {
                     definition.options.clone(),
                 )
             })
-            .chain(
-                definitions
-                    .iter()
-                    .cloned()
-                    .map(|definition| (definition, options.clone())),
-            )
+            .chain(std::iter::once((definition.clone(), options.clone())))
             .collect();
         let mut view_set =
             RegisteredViewSet::build(&self.session, &self.formats, all_definitions).await?;
         self.restore_streams(&mut view_set, &existing).await?;
-        let mut new_metadata = Vec::with_capacity(definitions.len());
-        for definition in definitions {
-            let id = canonical_view_id(&definition.name, &options)?;
-            new_metadata.push(MaterializedViewDefinition::new(
-                id.clone(),
-                definition.sql,
-                options.clone(),
-                view_set.plan_signatures[&id].clone(),
-            ));
-        }
+        let new_metadata = MaterializedViewDefinition::new(
+            id.clone(),
+            definition.sql,
+            options,
+            view_set.plan_signatures[&id].clone(),
+        );
         for view in view_set
             .graph
             .topological_order()
@@ -159,26 +148,27 @@ impl InProcessPipelineClient {
             let format = self.formats.catalog(catalog).ok_or_else(|| {
                 PipelineError::Catalog(format!("no lake format registered for catalog `{catalog}`"))
             })?;
+            // RegisteredViewSet::build has already normalized node.query and
+            // materialized every input identity required by OJV maintenance.
+            let schema = Arc::new(node.query.schema().as_arrow().clone());
             format
-                .create_materialized_view_table(view.clone(), materialized_view_schema(&node.query))
+                .create_materialized_view_table(view.clone(), schema)
                 .await
                 .map_err(|error| PipelineError::Catalog(error.to_string()))?;
         }
-        for definition in &new_metadata {
-            let streams = view_set
-                .streams
-                .lock()
-                .await
-                .get(&definition.node_id)
-                .expect("planned MV streams")
-                .values()
-                .cloned()
-                .collect::<Vec<_>>();
-            self.metadata
-                .create_materialized_view(definition, &streams)
-                .await
-                .map_err(metadata_error)?;
-        }
+        let streams = view_set
+            .streams
+            .lock()
+            .await
+            .get(&new_metadata.node_id)
+            .expect("planned MV streams")
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        self.metadata
+            .create_materialized_view(&new_metadata, &streams)
+            .await
+            .map_err(metadata_error)?;
         *self.view_set.write().expect("view set lock poisoned") = Some(Arc::new(view_set));
         Ok(())
     }

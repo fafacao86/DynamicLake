@@ -3,7 +3,6 @@ use dynamic_lake_core::{PipelineError, PipelineResult};
 
 use crate::ivm::cte::CteQuery;
 use crate::ivm::error::IvmError;
-use crate::ivm::normalize::{materialized_view_delta_plan, row_id_columns};
 use crate::ivm::ojv::OjvAnalyzer;
 
 use super::IvmRefreshContext;
@@ -97,9 +96,7 @@ pub fn plan_incremental_view(
     else {
         return Ok(None);
     };
-    let plan = materialized_view_delta_plan(delta, row_id_columns(normalized.schema()).len())
-        .map_err(|error| PipelineError::Invalid(error.to_string()))?;
-    Ok(Some(CteQuery::new(plan).map_err(|error| {
+    Ok(Some(CteQuery::new(delta).map_err(|error| {
         PipelineError::Invalid(error.to_string())
     })?))
 }
@@ -155,7 +152,7 @@ mod tests {
     ) -> Result<Option<LogicalPlan>, Box<dyn std::error::Error>> {
         let session = session().await?;
         let plan = session.state().create_logical_plan(sql).await?;
-        let normalized = IvmNormalizer::default()
+        let normalized = IvmNormalizer
             .normalize(plan, &dynamic_lake_format::LakeFormatRegistry::new())
             .await?;
         Ok(IvmRewriter::new(&normalized.plan, refresh(changed))?

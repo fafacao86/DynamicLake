@@ -33,7 +33,7 @@ pub async fn compile_view_definitions(
             .await
             .map_err(|error| PipelineError::Execution(error.to_string()))?;
         let optimized = optimizer.optimize(query)?;
-        let normalized = IvmNormalizer::default()
+        let normalized = IvmNormalizer
             .normalize(optimized, formats)
             .await
             .map_err(|error| PipelineError::Invalid(format!("IVM normalize failed: {error}")))?;

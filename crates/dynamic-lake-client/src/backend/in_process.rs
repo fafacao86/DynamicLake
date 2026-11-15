@@ -116,12 +116,12 @@ impl InProcessPipelineClient {
 
 #[async_trait]
 impl PipelineClientBackend for InProcessPipelineClient {
-    async fn create_views(
+    async fn create_view(
         &self,
-        definitions: Vec<ViewDefinition>,
+        definition: ViewDefinition,
         options: PipelineBuildOptions,
     ) -> PipelineResult<()> {
-        self.create_views_impl(definitions, options).await
+        self.create_view_impl(definition, options).await
     }
 
     async fn query_sql(&self, sql: &str) -> PipelineResult<Vec<RecordBatch>> {
@@ -277,15 +277,15 @@ mod tests {
             vec![
                 (
                     ViewDefinition {
-                        name: "paimon.default.mv".to_string(),
-                        sql: "SELECT value FROM source".to_string(),
+                        name: "paimon.default.downstream".to_string(),
+                        sql: "SELECT value FROM mv".to_string(),
                     },
                     PipelineBuildOptions::default(),
                 ),
                 (
                     ViewDefinition {
-                        name: "paimon.default.downstream".to_string(),
-                        sql: "SELECT value FROM mv".to_string(),
+                        name: "paimon.default.mv".to_string(),
+                        sql: "SELECT value FROM source".to_string(),
                     },
                     PipelineBuildOptions::default(),
                 ),

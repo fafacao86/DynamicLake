@@ -31,6 +31,22 @@ pub fn hidden_row_id() -> Column {
     Column::from_name(ROW_ID_COLUMN)
 }
 
+/// Return every column whose name is exactly [`ROW_ID_COLUMN`].
+///
+/// The qualifier is preserved, which lets a join keep one row-id per input
+/// even though the unqualified field name is identical:
+///
+/// ```text
+/// input schema fields          returned columns
+/// -------------------          ----------------
+/// a.k
+/// a.__ivm_row_id      ----->   a.__ivm_row_id
+/// b.k
+/// b.__ivm_row_id      ----->   b.__ivm_row_id
+/// ```
+///
+/// Persisted OJV aliases such as `__ivm_input_0_row_id` have a different field
+/// name and are therefore not returned.
 pub fn row_id_columns(schema: &DFSchema) -> Vec<Column> {
     schema
         .iter()

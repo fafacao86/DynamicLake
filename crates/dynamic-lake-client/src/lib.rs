@@ -37,10 +37,10 @@ impl PipelineClient {
     ) -> MaterializedViewBuilder {
         MaterializedViewBuilder {
             client: self.clone(),
-            definitions: vec![ViewDefinition {
+            definition: ViewDefinition {
                 name: name.into(),
                 sql: sql.into(),
-            }],
+            },
         }
     }
 
@@ -89,22 +89,14 @@ impl PipelineClient {
 
 pub struct MaterializedViewBuilder {
     client: PipelineClient,
-    definitions: Vec<ViewDefinition>,
+    definition: ViewDefinition,
 }
 
 impl MaterializedViewBuilder {
-    pub fn materialized_view(mut self, name: impl Into<String>, sql: impl Into<String>) -> Self {
-        self.definitions.push(ViewDefinition {
-            name: name.into(),
-            sql: sql.into(),
-        });
-        self
-    }
-
     pub async fn create(self) -> PipelineResult<()> {
         self.client
             .backend
-            .create_views(self.definitions, self.client.build_options)
+            .create_view(self.definition, self.client.build_options)
             .await
     }
 }

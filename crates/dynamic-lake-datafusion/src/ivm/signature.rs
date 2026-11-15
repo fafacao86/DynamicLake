@@ -42,7 +42,7 @@ mod tests {
         sql: &str,
     ) -> Result<IvmPlanSignature, Box<dyn std::error::Error>> {
         let plan = session.state().create_logical_plan(sql).await?;
-        let normalized = IvmNormalizer::default()
+        let normalized = IvmNormalizer
             .normalize(plan, &dynamic_lake_format::LakeFormatRegistry::new())
             .await?;
         Ok(IvmPlanSignatureGenerator.generate(&normalized.plan))

@@ -111,6 +111,19 @@ impl<'a> OjvSecondaryDeltaPlanner<'a> {
     }
 
     /// Positive primary rows make existing orphan rows cease to be orphans.
+    ///
+    /// ```text
+    /// applied view                           candidate
+    /// +---------------------------+          +---------------------------+
+    /// | input ids; affected = NULL|          | affected = NULL           |
+    /// | stable key                |          | stable key                |
+    /// +---------------------------+          +---------------------------+
+    ///              |                                      |
+    ///              +-------- LEFT SEMI ON stable key ------+
+    ///                              |
+    ///                              v
+    ///                    ceased orphan deletes
+    /// ```
     pub fn ceased_orphans(
         &self,
         positive_primary: &LogicalPlan,
@@ -133,6 +146,19 @@ impl<'a> OjvSecondaryDeltaPlanner<'a> {
     }
 
     /// Negative primary rows may create new orphan rows.
+    ///
+    /// ```text
+    /// candidate                              applied view
+    /// +---------------------------+          +---------------------------+
+    /// | affected = NULL           |          | any affected id non-NULL  |
+    /// | stable key                |          | stable key                |
+    /// +---------------------------+          +---------------------------+
+    ///              |                                      |
+    ///              +-------- LEFT ANTI ON stable key ------+
+    ///                              |
+    ///                              v
+    ///                     new orphan inserts
+    /// ```
     pub fn new_orphans(
         &self,
         negative_primary: &LogicalPlan,
@@ -193,6 +219,12 @@ impl<'a> OjvSecondaryDeltaPlanner<'a> {
     }
 
     fn view_state(&self, before_view: &LogicalPlan) -> Result<LogicalPlan, IvmError> {
+        // Restore persisted input ids from the before-view:
+        //
+        // before-view qualified source row-id
+        // a.__ivm_row_id -----------------> __ivm_input_0_row_id
+        // b.__ivm_row_id -----------------> __ivm_input_1_row_id
+        // all input ids ------------------> final __ivm_row_id
         let mut exprs = Vec::new();
         let mut final_parts = Vec::new();
         let mut stable_parts = Vec::new();
@@ -324,7 +356,7 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::datasource::MemTable;
-    use datafusion::logical_expr::logical_plan::TableScan;
+    use datafusion::logical_expr::logical_plan::TableScanBuilder;
     use datafusion::prelude::SessionContext;
 
     use crate::ivm::normalize::{IvmNormalizer, register_ivm_functions};
@@ -380,7 +412,7 @@ mod tests {
             .state()
             .create_logical_plan("SELECT a_id, b_id FROM a LEFT JOIN b ON a_id = b_id")
             .await?;
-        let normalized = IvmNormalizer::default()
+        let normalized = IvmNormalizer
             .normalize(plan, &dynamic_lake_format::LakeFormatRegistry::new())
             .await?;
         let analysis = OjvAnalyzer.analyze(&normalized.plan)?;
@@ -400,13 +432,11 @@ mod tests {
         };
         rewritten.insert(
             OjvInputId::new(1),
-            LogicalPlan::TableScan(TableScan::try_new(
-                old_b.table_name.clone(),
-                delta_scan.source,
-                old_b.projection.clone(),
-                vec![],
-                None,
-            )?),
+            LogicalPlan::TableScan(
+                TableScanBuilder::new(old_b.table_name.clone(), delta_scan.source)
+                    .with_projection(old_b.projection.clone())
+                    .build()?,
+            ),
         );
         let delta = PrimaryDeltaPlanner.plan(multi_join, OjvInputId::new(1), &rewritten)?;
         let empty = LogicalPlan::Filter(Filter::try_new(lit(false), Arc::new(delta.clone()))?);

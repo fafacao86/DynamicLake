@@ -6,13 +6,15 @@ pub mod row_id;
 use std::sync::Arc;
 
 use async_recursion::async_recursion;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::Column;
-use datafusion::logical_expr::logical_plan::{Aggregate, Join, Projection, TableScan, Union};
-use datafusion::logical_expr::{Expr, ExprSchemable, JoinType, LogicalPlan};
+use datafusion::logical_expr::logical_plan::{
+    Aggregate, Filter, Join, Projection, TableScan, TableScanBuilder, Union,
+};
+use datafusion::logical_expr::{Expr, JoinType, LogicalPlan};
 use dynamic_lake_format::LakeFormatRegistry;
 
 use crate::ivm::error::IvmError;
+use crate::ivm::ojv::{OjvAnalysis, OjvAnalyzer, OjvMultiJoin, project_output_for_ojv};
 
 use super::plan_utils::table_identifier;
 
@@ -41,14 +43,54 @@ impl NormalizedIvmPlan {
 #[derive(Debug, Clone, Default)]
 pub struct IvmNormalizer;
 
+struct IvmNormalizerContext<'a> {
+    formats: &'a LakeFormatRegistry,
+    analysis: Option<&'a OjvAnalysis>,
+}
+
+impl<'a> IvmNormalizerContext<'a> {
+    fn new(formats: &'a LakeFormatRegistry, analysis: Option<&'a OjvAnalysis>) -> Self {
+        Self { formats, analysis }
+    }
+
+    fn ojv_root(&self, join: &Join) -> Option<&'a OjvMultiJoin> {
+        self.analysis?.multi_joins.iter().find(|multi_join| {
+            matches!(&multi_join.original_root, LogicalPlan::Join(root) if root == join)
+        })
+    }
+}
+
 impl IvmNormalizer {
     pub async fn normalize(
         &self,
         plan: LogicalPlan,
         formats: &LakeFormatRegistry,
     ) -> Result<NormalizedIvmPlan, IvmError> {
+        // Row-id normalization pipeline:
+        //
+        // SQL / logical join tree
+        //          |
+        //          v
+        // +------------------+
+        // | OjvAnalyzer      | assign stable input ids
+        // +------------------+
+        //          |
+        //          v
+        // recursive normalize
+        //   each input scan -> qualified __ivm_row_id
+        //          |
+        //          v
+        // OJV multi-join root
+        //   input i -> __ivm_input_i_row_id
+        //   all inputs -> final __ivm_row_id
+        //
+        // Analyze before normalization so each OJV root can own its input
+        // identity columns. Non-OJV join shapes currently fall back to their
+        // local row-id handling.
+        let analysis = OjvAnalyzer.analyze(&plan).ok();
+        let context = IvmNormalizerContext::new(formats, analysis.as_ref());
         Ok(NormalizedIvmPlan::new(
-            self.normalize_plan(plan, formats).await?,
+            self.normalize_plan(plan, &context).await?,
         ))
     }
 
@@ -56,28 +98,17 @@ impl IvmNormalizer {
     async fn normalize_plan(
         &self,
         plan: LogicalPlan,
-        formats: &LakeFormatRegistry,
+        context: &IvmNormalizerContext<'_>,
     ) -> Result<LogicalPlan, IvmError> {
         match plan {
-            LogicalPlan::TableScan(scan) => self.normalize_scan(scan, formats).await,
+            LogicalPlan::TableScan(scan) => self.normalize_scan(scan, context).await,
             LogicalPlan::Projection(projection) => {
-                self.normalize_projection(projection, formats).await
+                self.normalize_projection(projection, context).await
             }
-            LogicalPlan::Filter(filter) => {
-                let input = Arc::new(
-                    self.normalize_plan((*filter.input).clone(), formats)
-                        .await?,
-                );
-                Ok(LogicalPlan::Filter(
-                    datafusion::logical_expr::logical_plan::Filter::try_new(
-                        filter.predicate,
-                        input,
-                    )?,
-                ))
-            }
-            LogicalPlan::Join(join) => self.normalize_join(join, formats).await,
-            LogicalPlan::Union(union) => self.normalize_union(union, formats).await,
-            LogicalPlan::Aggregate(aggregate) => self.normalize_aggregate(aggregate, formats).await,
+            LogicalPlan::Filter(filter) => self.normalize_filter(filter, context).await,
+            LogicalPlan::Join(join) => self.normalize_join(join, context).await,
+            LogicalPlan::Union(union) => self.normalize_union(union, context).await,
+            LogicalPlan::Aggregate(aggregate) => self.normalize_aggregate(aggregate, context).await,
             LogicalPlan::EmptyRelation(empty) => Ok(LogicalPlan::Projection(Projection::try_new(
                 vec![datafusion::logical_expr::lit(0_i64).alias(ROW_ID_COLUMN)],
                 Arc::new(LogicalPlan::EmptyRelation(empty)),
@@ -89,7 +120,7 @@ impl IvmNormalizer {
     async fn normalize_scan(
         &self,
         scan: TableScan,
-        formats: &LakeFormatRegistry,
+        context: &IvmNormalizerContext<'_>,
     ) -> Result<LogicalPlan, IvmError> {
         let source_schema = scan.source.schema();
         let identity_columns = if source_schema
@@ -103,7 +134,7 @@ impl IvmNormalizer {
             let catalog = table.parts().first().ok_or_else(|| {
                 IvmError::SourceMetadata(format!("table `{table}` has no catalog"))
             })?;
-            let format = formats.format(catalog).ok_or_else(|| {
+            let format = context.formats.format(catalog).ok_or_else(|| {
                 IvmError::SourceMetadata(format!("no lake format registered for `{catalog}`"))
             })?;
             format
@@ -149,13 +180,9 @@ impl IvmNormalizer {
                 projection.push(index);
             }
         }
-        let scan = TableScan::try_new(
-            scan.table_name.clone(),
-            Arc::clone(&scan.source),
-            Some(projection),
-            scan.filters,
-            scan.fetch,
-        )?;
+        let scan = TableScanBuilder::from(scan)
+            .with_projection(Some(projection))
+            .build()?;
         if identity_columns.len() == 1 && identity_columns[0] == ROW_ID_COLUMN {
             return Ok(LogicalPlan::TableScan(scan));
         }
@@ -187,14 +214,20 @@ impl IvmNormalizer {
     async fn normalize_projection(
         &self,
         projection: Projection,
-        formats: &LakeFormatRegistry,
+        context: &IvmNormalizerContext<'_>,
     ) -> Result<LogicalPlan, IvmError> {
         let input = Arc::new(
-            self.normalize_plan((*projection.input).clone(), formats)
+            self.normalize_plan((*projection.input).clone(), context)
                 .await?,
         );
         let mut exprs = projection.expr;
-        for column in row_id_columns(input.schema()) {
+        let hidden_columns = input
+            .schema()
+            .iter()
+            .filter(|(_, field)| field.name().starts_with("__ivm_"))
+            .map(|(qualifier, field)| Column::new(qualifier.cloned(), field.name()))
+            .collect::<Vec<_>>();
+        for column in hidden_columns {
             if !projection.schema.has_column(&column) {
                 exprs.push(Expr::Column(column));
             }
@@ -202,10 +235,25 @@ impl IvmNormalizer {
         Ok(LogicalPlan::Projection(Projection::try_new(exprs, input)?))
     }
 
+    async fn normalize_filter(
+        &self,
+        filter: Filter,
+        context: &IvmNormalizerContext<'_>,
+    ) -> Result<LogicalPlan, IvmError> {
+        let input = Arc::new(
+            self.normalize_plan((*filter.input).clone(), context)
+                .await?,
+        );
+        Ok(LogicalPlan::Filter(Filter::try_new(
+            filter.predicate,
+            input,
+        )?))
+    }
+
     async fn normalize_join(
         &self,
         join: Join,
-        formats: &LakeFormatRegistry,
+        context: &IvmNormalizerContext<'_>,
     ) -> Result<LogicalPlan, IvmError> {
         if !matches!(
             join.join_type,
@@ -213,9 +261,10 @@ impl IvmNormalizer {
         ) {
             return Err(IvmError::UnsupportedJoinType(join.join_type));
         }
-        let left = Arc::new(self.normalize_plan((*join.left).clone(), formats).await?);
-        let right = Arc::new(self.normalize_plan((*join.right).clone(), formats).await?);
-        Ok(LogicalPlan::Join(Join::try_new(
+        let ojv_root = context.ojv_root(&join);
+        let left = Arc::new(self.normalize_plan((*join.left).clone(), context).await?);
+        let right = Arc::new(self.normalize_plan((*join.right).clone(), context).await?);
+        let plan = LogicalPlan::Join(Join::try_new(
             left,
             right,
             join.on,
@@ -224,18 +273,22 @@ impl IvmNormalizer {
             join.join_constraint,
             join.null_equality,
             join.null_aware,
-        )?))
+        )?);
+        match ojv_root {
+            Some(multi_join) => project_output_for_ojv(plan, multi_join),
+            None => Ok(plan),
+        }
     }
 
     async fn normalize_union(
         &self,
         union: Union,
-        formats: &LakeFormatRegistry,
+        context: &IvmNormalizerContext<'_>,
     ) -> Result<LogicalPlan, IvmError> {
         let output_width = union.schema.fields().len();
         let mut inputs = Vec::with_capacity(union.inputs.len());
         for (branch, input) in union.inputs.into_iter().enumerate() {
-            let input = Arc::new(self.normalize_plan((*input).clone(), formats).await?);
+            let input = Arc::new(self.normalize_plan((*input).clone(), context).await?);
             let row_id = single_row_id(&input)?;
             let mut exprs = input
                 .schema()
@@ -259,11 +312,11 @@ impl IvmNormalizer {
     async fn normalize_aggregate(
         &self,
         aggregate: Aggregate,
-        formats: &LakeFormatRegistry,
+        context: &IvmNormalizerContext<'_>,
     ) -> Result<LogicalPlan, IvmError> {
         let group_key_count = aggregate.group_expr.len();
         let input = Arc::new(
-            self.normalize_plan((*aggregate.input).clone(), formats)
+            self.normalize_plan((*aggregate.input).clone(), context)
                 .await?,
         );
         let aggregate = Aggregate::try_new(input, aggregate.group_expr, aggregate.aggr_expr)?;
@@ -292,101 +345,7 @@ pub async fn normalize_ivm_plan(
     plan: LogicalPlan,
     formats: &LakeFormatRegistry,
 ) -> Result<NormalizedIvmPlan, IvmError> {
-    IvmNormalizer::default().normalize(plan, formats).await
-}
-
-/// Build the persisted schema of a normalized IVM view.
-pub fn materialized_view_schema(plan: &LogicalPlan) -> SchemaRef {
-    let source_row_ids = plan
-        .schema()
-        .fields()
-        .iter()
-        .filter(|field| field.name() == ROW_ID_COLUMN)
-        .count();
-    if source_row_ids <= 1 {
-        return Arc::new(plan.schema().as_arrow().clone());
-    }
-    let mut input = 0;
-    let mut fields = plan
-        .schema()
-        .as_arrow()
-        .fields()
-        .iter()
-        .map(|field| {
-            if field.name() == ROW_ID_COLUMN {
-                let renamed = field
-                    .as_ref()
-                    .clone()
-                    .with_name(format!("__ivm_input_{input}_row_id"));
-                input += 1;
-                renamed
-            } else {
-                field.as_ref().clone()
-            }
-        })
-        .collect::<Vec<_>>();
-    fields.push(Field::new(ROW_ID_COLUMN, DataType::Utf8, false));
-    Arc::new(Schema::new(fields))
-}
-
-/// Add a stable output identity and expose each input identity for an OJV.
-pub fn materialized_view_plan(plan: LogicalPlan) -> Result<LogicalPlan, IvmError> {
-    let row_ids = row_id_columns(plan.schema());
-    if row_ids.len() <= 1 {
-        return Ok(plan);
-    }
-    let mut exprs = plan
-        .schema()
-        .columns()
-        .into_iter()
-        .filter(|column| column.name != ROW_ID_COLUMN)
-        .map(Expr::Column)
-        .collect::<Vec<_>>();
-    for (index, column) in row_ids.iter().enumerate() {
-        exprs.push(Expr::Column(column.clone()).alias(format!("__ivm_input_{index}_row_id")));
-    }
-    exprs.push(
-        ivm_sha1_expr(RowIdDomain::Join, row_ids.into_iter().map(Expr::Column))
-            .cast_to(&DataType::Utf8, plan.schema())?
-            .alias(ROW_ID_COLUMN),
-    );
-    Ok(LogicalPlan::Projection(Projection::try_new(
-        exprs,
-        Arc::new(plan),
-    )?))
-}
-
-/// OJV deltas carry input identities; derive the persisted join identity.
-pub fn materialized_view_delta_plan(
-    plan: LogicalPlan,
-    input_count: usize,
-) -> Result<LogicalPlan, IvmError> {
-    if plan
-        .schema()
-        .has_column_with_unqualified_name(ROW_ID_COLUMN)
-    {
-        return Ok(plan);
-    }
-    let columns = plan.schema().columns();
-    let mut identities = Vec::with_capacity(input_count);
-    for index in 0..input_count {
-        let name = format!("__ivm_input_{index}_row_id");
-        let column = columns
-            .iter()
-            .find(|column| column.name == name)
-            .ok_or_else(|| IvmError::UnsupportedOperator(format!("delta is missing `{name}`")))?;
-        identities.push(Expr::Column(column.clone()));
-    }
-    let mut exprs = columns.into_iter().map(Expr::Column).collect::<Vec<_>>();
-    exprs.push(
-        ivm_sha1_expr(RowIdDomain::Join, identities)
-            .cast_to(&DataType::Utf8, plan.schema())?
-            .alias(ROW_ID_COLUMN),
-    );
-    Ok(LogicalPlan::Projection(Projection::try_new(
-        exprs,
-        Arc::new(plan),
-    )?))
+    IvmNormalizer.normalize(plan, formats).await
 }
 
 #[cfg(test)]
@@ -419,7 +378,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn left_join_keeps_one_row_id_per_input() -> Result<(), Box<dyn std::error::Error>> {
+    async fn left_join_exposes_input_and_output_identities()
+    -> Result<(), Box<dyn std::error::Error>> {
         let session = session_with_tables(&[
             ("a", &[ROW_ID_COLUMN, "a_id"]),
             ("b", &[ROW_ID_COLUMN, "b_id"]),
@@ -433,7 +393,7 @@ mod tests {
             .await
             .expect("normalize left join");
 
-        assert_eq!(row_id_columns(normalized.plan.schema()).len(), 2);
+        assert_eq!(row_id_columns(normalized.plan.schema()).len(), 1);
         assert!(
             normalized
                 .plan
@@ -441,6 +401,16 @@ mod tests {
                 .to_string()
                 .contains("Left Join")
         );
+        let names = normalized
+            .plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"__ivm_input_0_row_id"));
+        assert!(names.contains(&"__ivm_input_1_row_id"));
+        assert!(names.contains(&ROW_ID_COLUMN));
         Ok(())
     }
 
@@ -470,15 +440,10 @@ mod tests {
             Field::new("k", DataType::Int64, false),
         ]));
         let source = Arc::new(DefaultTableSource::new(Arc::new(EmptyTable::new(schema))));
-        let scan = TableScan::try_new(
-            TableReference::bare("a"),
-            source,
-            Some(vec![1]),
-            Vec::new(),
-            None,
-        )?;
-        let normalized =
-            IvmNormalizer::default().add_identity_projection(scan, vec!["id".to_string()])?;
+        let scan = TableScanBuilder::new(TableReference::bare("a"), source)
+            .with_projection(Some(vec![1]))
+            .build()?;
+        let normalized = IvmNormalizer.add_identity_projection(scan, vec!["id".to_string()])?;
 
         let names = normalized
             .schema()

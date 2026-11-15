@@ -5,6 +5,7 @@
 mod analyzer;
 mod forward_join_key_graph;
 mod multi_join;
+mod output;
 mod primary;
 mod secondary;
 
@@ -14,5 +15,6 @@ pub use multi_join::{
     OjvAnalysis, OjvInputId, OjvJoinInput, OjvJoinKeyEdge, OjvJoinNode, OjvJoinTree, OjvMultiJoin,
     input_row_id_name,
 };
+pub(crate) use output::project_output_for_ojv;
 pub use primary::PrimaryDeltaPlanner;
 pub use secondary::OjvSecondaryDeltaPlanner;

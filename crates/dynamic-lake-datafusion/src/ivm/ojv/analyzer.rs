@@ -236,7 +236,7 @@ mod tests {
                  LEFT JOIN c ON b_id = c_id",
             )
             .await?;
-        let normalized = IvmNormalizer::default()
+        let normalized = IvmNormalizer
             .normalize(plan, &dynamic_lake_format::LakeFormatRegistry::new())
             .await?;
         let analysis = OjvAnalyzer.analyze(&normalized.plan)?;
@@ -289,7 +289,7 @@ mod tests {
             ),
         ] {
             let plan = session.state().create_logical_plan(sql).await?;
-            let normalized = IvmNormalizer::default()
+            let normalized = IvmNormalizer
                 .normalize(plan, &dynamic_lake_format::LakeFormatRegistry::new())
                 .await?;
             assert!(matches!(
