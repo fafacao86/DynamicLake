@@ -27,7 +27,7 @@ use futures::StreamExt;
 
 use super::delta::{IvmScanKind, IvmScanNode};
 use super::normalize::ROW_KIND_COLUMN;
-use super::plan_utils::table_identifier;
+use super::plan_utils::table_scan_identifier;
 
 /// Attach lake scan planning to a DataFusion session.
 pub fn install_lake_scans(session: SessionContext, formats: LakeFormatRegistry) -> SessionContext {
@@ -85,7 +85,7 @@ impl ExtensionPlanner for IvmExtensionPlanner {
             return Ok(None);
         };
         let scan = scan_node.source();
-        let table = table_identifier(&scan.table_name)?;
+        let table = table_scan_identifier(scan)?;
         let planner = self.planner_for(&table)?;
         let execution = match scan_node.kind() {
             IvmScanKind::Snapshot(version) => {

@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use datafusion::common::TableReference;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
@@ -16,6 +15,7 @@ use dynamic_lake_format::LakeFormatRegistry;
 
 use crate::DataFusionPlanOptimizer;
 
+use super::plan_utils::table_scan_identifier;
 use super::{IvmNormalizer, IvmPlanSignatureGenerator};
 
 /// Compile SQL definitions into a dependency graph and signatures of its plans.
@@ -56,10 +56,7 @@ fn prepare_table(
     query
         .apply(&mut |node: &LogicalPlan| {
             if let LogicalPlan::TableScan(scan) = node {
-                let identifier =
-                    table_reference_to_identifier(&scan.table_name).map_err(|error| {
-                        datafusion::error::DataFusionError::External(Box::new(error))
-                    })?;
+                let identifier = table_scan_identifier(scan)?;
                 references.insert(identifier);
             }
             Ok(TreeNodeRecursion::Continue)
@@ -108,17 +105,4 @@ fn object_name_parts(name: &ObjectName) -> PipelineResult<Vec<String>> {
                 })
         })
         .collect()
-}
-
-fn table_reference_to_identifier(reference: &TableReference) -> PipelineResult<TableIdentifier> {
-    let parts = match reference {
-        TableReference::Bare { table } => vec![table.to_string()],
-        TableReference::Partial { schema, table } => vec![schema.to_string(), table.to_string()],
-        TableReference::Full {
-            catalog,
-            schema,
-            table,
-        } => vec![catalog.to_string(), schema.to_string(), table.to_string()],
-    };
-    TableIdentifier::try_new(parts)
 }

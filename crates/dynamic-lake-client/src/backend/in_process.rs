@@ -14,7 +14,10 @@ use dynamic_lake_core::{
 use dynamic_lake_datafusion::ivm::{
     compile_view_definitions, normalize::register_ivm_functions, physical::install_lake_scans,
 };
-use dynamic_lake_format::{CreateDatabaseRequest, CreateTableRequest, LakeFormatRegistry};
+use dynamic_lake_format::{
+    CatalogConfig, CatalogLoaderRegistry, CatalogManager, CreateDatabaseRequest,
+    CreateTableRequest, LakeFormatRegistry, register_catalog_providers,
+};
 
 use crate::ViewDefinition;
 
@@ -66,6 +69,7 @@ impl RegisteredViewSet {
 pub struct InProcessPipelineClient {
     session: SessionContext,
     formats: LakeFormatRegistry,
+    catalogs: Option<Arc<CatalogManager>>,
     metadata: MetastoreRepository,
     view_set: Arc<RwLock<Option<Arc<RegisteredViewSet>>>>,
 }
@@ -74,6 +78,16 @@ impl InProcessPipelineClient {
     pub async fn new(
         session: SessionContext,
         formats: LakeFormatRegistry,
+        metadata_path: impl AsRef<Path>,
+        metadata_factory: &dyn MetastoreFactory,
+    ) -> PipelineResult<Self> {
+        Self::new_with_catalogs(session, formats, None, metadata_path, metadata_factory).await
+    }
+
+    async fn new_with_catalogs(
+        session: SessionContext,
+        formats: LakeFormatRegistry,
+        catalogs: Option<Arc<CatalogManager>>,
         metadata_path: impl AsRef<Path>,
         metadata_factory: &dyn MetastoreFactory,
     ) -> PipelineResult<Self> {
@@ -88,11 +102,41 @@ impl InProcessPipelineClient {
         let server = Self {
             session,
             formats,
+            catalogs,
             metadata,
             view_set: Arc::new(RwLock::new(None)),
         };
         server.load_views().await?;
         Ok(server)
+    }
+
+    pub async fn open_with_catalogs(
+        session: SessionContext,
+        loaders: &CatalogLoaderRegistry,
+        catalogs: &[CatalogConfig],
+        default_catalog: impl Into<String>,
+        metadata_path: impl AsRef<Path>,
+        metadata_factory: &dyn MetastoreFactory,
+    ) -> PipelineResult<Self> {
+        let catalogs = Arc::new(
+            CatalogManager::load(loaders, catalogs, default_catalog)
+                .await
+                .map_err(|error| PipelineError::Catalog(error.to_string()))?,
+        );
+        register_catalog_providers(&session, Arc::clone(&catalogs))
+            .map_err(|error| PipelineError::Catalog(error.to_string()))?;
+        Self::new_with_catalogs(
+            session,
+            catalogs.registry().clone(),
+            Some(catalogs),
+            metadata_path,
+            metadata_factory,
+        )
+        .await
+    }
+
+    pub fn catalogs(&self) -> Option<&Arc<CatalogManager>> {
+        self.catalogs.as_ref()
     }
 
     fn refresh_engine(&self) -> PipelineResult<refresh::RefreshEngine> {
@@ -155,35 +199,6 @@ impl PipelineClientBackend for InProcessPipelineClient {
 
     async fn latest_version(&self, table: &TableIdentifier) -> PipelineResult<i64> {
         table_latest_version(&self.formats, table).await
-    }
-
-    async fn append_batches(
-        &self,
-        table: &TableIdentifier,
-        batches: Vec<RecordBatch>,
-    ) -> PipelineResult<()> {
-        if self
-            .view_set
-            .read()
-            .expect("view set lock poisoned")
-            .as_ref()
-            .is_some_and(|registered| registered.graph.node(table).is_some())
-        {
-            return Err(PipelineError::Invalid(format!(
-                "cannot append directly to materialized view `{table}`"
-            )));
-        }
-        self.formats
-            .append_batches(&self.session, table, batches)
-            .await
-            .map_err(|error| PipelineError::Execution(error.to_string()))
-    }
-
-    async fn register_table_snapshot(&self, table: &TableIdentifier) -> PipelineResult<()> {
-        self.formats
-            .register_table_snapshot(&self.session, table)
-            .await
-            .map_err(|error| PipelineError::Catalog(error.to_string()))
     }
 
     async fn refresh_incremental(&self) -> PipelineResult<()> {

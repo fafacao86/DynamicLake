@@ -30,14 +30,6 @@ pub trait PipelineClientBackend: Send + Sync {
 
     async fn latest_version(&self, table: &TableIdentifier) -> PipelineResult<i64>;
 
-    async fn append_batches(
-        &self,
-        table: &TableIdentifier,
-        batches: Vec<RecordBatch>,
-    ) -> PipelineResult<()>;
-
-    async fn register_table_snapshot(&self, table: &TableIdentifier) -> PipelineResult<()>;
-
     async fn refresh_incremental(&self) -> PipelineResult<()>;
 
     async fn refresh_full(&self) -> PipelineResult<()>;

@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 
-use datafusion::common::TableReference;
 use datafusion::logical_expr::LogicalPlan;
 
-use crate::ivm::plan_utils::reference_parts;
+use crate::ivm::plan_utils::table_scan_identifier;
 
 use super::IvmRefreshContext;
 
@@ -34,7 +33,9 @@ impl IvmDeltaRewriteScope {
             return *changed;
         }
         let mut changed = match plan {
-            LogicalPlan::TableScan(scan) => is_changed_table(&scan.table_name, changed_table),
+            LogicalPlan::TableScan(scan) => {
+                table_scan_identifier(scan).is_ok_and(|table| table == *changed_table)
+            }
             _ => false,
         };
         if !changed {
@@ -46,20 +47,4 @@ impl IvmDeltaRewriteScope {
         self.changed.insert(plan.clone(), changed);
         changed
     }
-}
-
-pub(super) fn is_changed_table(
-    reference: &TableReference,
-    changed_table: &dynamic_lake_core::TableIdentifier,
-) -> bool {
-    let reference_parts = reference_parts(reference);
-    let changed_parts = changed_table.parts();
-    if reference_parts.len() > changed_parts.len() {
-        return false;
-    }
-    let changed_suffix = &changed_parts[changed_parts.len() - reference_parts.len()..];
-    reference_parts
-        .iter()
-        .zip(changed_suffix)
-        .all(|(reference, changed)| reference.eq_ignore_ascii_case(changed))
 }

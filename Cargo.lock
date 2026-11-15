@@ -2178,6 +2178,7 @@ dependencies = [
  "dynamic-lake-core",
  "serde",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2197,8 +2198,10 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "datafusion",
+ "dynamic-lake-client",
  "dynamic-lake-core",
  "dynamic-lake-format",
+ "dynamic-lake-metastore-redb",
  "futures",
  "paimon",
  "paimon-datafusion",

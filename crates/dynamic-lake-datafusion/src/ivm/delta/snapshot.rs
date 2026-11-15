@@ -2,7 +2,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::logical_expr::LogicalPlan;
 
 use crate::ivm::error::IvmError;
-use crate::ivm::plan_utils::table_identifier;
+use crate::ivm::plan_utils::table_scan_identifier;
 
 use super::context::IvmRefreshContext;
 use super::scan::IvmScanNode;
@@ -31,7 +31,7 @@ impl<'a> IvmSnapshotPlanner<'a> {
                 let LogicalPlan::TableScan(scan) = plan else {
                     return Ok(Transformed::no(plan));
                 };
-                let table = table_identifier(&scan.table_name)?;
+                let table = table_scan_identifier(&scan)?;
                 let interval = self.refresh.interval_for(&table).ok_or_else(|| {
                     datafusion::error::DataFusionError::Plan(format!(
                         "missing IVM interval for {}",

@@ -20,6 +20,8 @@ paimon-datafusion = { path = "../../third-party/paimon-rust/crates/integrations/
 thiserror.workspace = true
 
 [dev-dependencies]
+dynamic-lake-client = { path = "../dynamic-lake-client" }
+dynamic-lake-metastore-redb = { path = "../dynamic-lake-metastore-redb" }
 tempfile = "3"
 tokio.workspace = true
 

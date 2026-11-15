@@ -6,7 +6,11 @@
 
 pub mod catalog;
 pub mod error;
+pub mod loader;
+pub mod manager;
+pub mod namespace;
 pub mod planner;
+pub mod provider;
 pub mod registry;
 
 use async_trait::async_trait;
@@ -17,9 +21,16 @@ pub use catalog::{
     DropTableRequest, LakeCatalog, LakeFormatKind, LakeTable, TableAlteration,
 };
 pub use error::{LakeFormatError, LakeFormatResult};
+pub use loader::{CatalogConfig, CatalogLoader, CatalogLoaderRegistry};
+pub use manager::{CatalogManager, ResolvedCatalogObject};
+pub use namespace::Namespace;
 pub use planner::{
     CHANGE_KIND_COLUMN, ChangeReadPlanRequest, LakeTablePlanner, ReadPlan, ReadPlanRequest,
     ScanAuthority, WriteMode, WritePlan, WritePlanRequest,
+};
+pub use provider::{
+    DynamicLakeCatalogProvider, DynamicLakeTableProvider, normalized_table_schema,
+    register_catalog_providers,
 };
 pub use registry::LakeFormatRegistry;
 

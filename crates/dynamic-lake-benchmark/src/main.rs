@@ -3,7 +3,7 @@ mod tools;
 
 use std::error::Error;
 
-#[tokio::main]
+#[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().collect::<Vec<_>>();
     let suite = args.get(1).map(String::as_str).unwrap_or("ojv");

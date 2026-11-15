@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::Schema;
-use dynamic_lake_client::PipelineClient;
 use dynamic_lake_core::TableIdentifier;
+use paimon::catalog::{Catalog, Identifier};
 
 pub mod tpch_dataset;
 
-pub async fn write_rows(
-    client: &PipelineClient,
+pub async fn write_paimon_rows(
+    catalog: &Arc<dyn Catalog>,
     table: &TableIdentifier,
     rows: impl IntoIterator<Item = (i64, i64)>,
     schema: &Arc<Schema>,
@@ -22,6 +22,16 @@ pub async fn write_rows(
             Arc::new(Int64Array::from(values)),
         ],
     )?;
-    client.append_batches(table, vec![batch]).await?;
+    let [_, database, object] = table.parts() else {
+        return Err(format!("expected catalog.database.table, got `{table}`").into());
+    };
+    let table = catalog
+        .get_table(&Identifier::new(database.clone(), object.clone()))
+        .await?;
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write()?;
+    writer.write_arrow_batch(&batch).await?;
+    let messages = writer.prepare_commit().await?;
+    builder.new_commit().commit(messages).await?;
     Ok(())
 }

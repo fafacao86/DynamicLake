@@ -64,18 +64,6 @@ impl PipelineClient {
         self.backend.latest_version(table).await
     }
 
-    pub async fn append_batches(
-        &self,
-        table: &TableIdentifier,
-        batches: Vec<RecordBatch>,
-    ) -> PipelineResult<()> {
-        self.backend.append_batches(table, batches).await
-    }
-
-    pub async fn register_table_snapshot(&self, table: &TableIdentifier) -> PipelineResult<()> {
-        self.backend.register_table_snapshot(table).await
-    }
-
     /// Check and refresh every registered view in dependency order.
     pub async fn trigger_incremental_refresh(&self) -> PipelineResult<()> {
         self.backend.refresh_incremental().await

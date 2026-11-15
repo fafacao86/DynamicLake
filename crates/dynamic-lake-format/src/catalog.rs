@@ -102,6 +102,18 @@ pub trait LakeCatalog: Send + Sync {
 
     async fn drop_database(&self, request: DropDatabaseRequest) -> super::LakeFormatResult<()>;
 
+    async fn list_databases(&self) -> super::LakeFormatResult<Vec<String>> {
+        Err(super::LakeFormatError::Unsupported(
+            "database listing".to_string(),
+        ))
+    }
+
+    async fn list_tables(&self, _database: &str) -> super::LakeFormatResult<Vec<String>> {
+        Err(super::LakeFormatError::Unsupported(
+            "table listing".to_string(),
+        ))
+    }
+
     async fn get_table(
         &self,
         table: &TableIdentifier,

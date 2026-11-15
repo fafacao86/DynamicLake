@@ -11,7 +11,7 @@ datafusion.workspace = true
 dynamic-lake-core = { path = "../dynamic-lake-core" }
 serde.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
-

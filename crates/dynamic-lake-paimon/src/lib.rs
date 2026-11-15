@@ -24,10 +24,11 @@ use dynamic_lake_core::{
     IVM_ROW_KIND_COLUMN, PipelineError, PipelineResult, RowKind, TableIdentifier,
 };
 use dynamic_lake_format::{
-    AlterTableRequest, ChangeReadPlanRequest, CreateDatabaseRequest, CreateTableRequest,
-    DropDatabaseRequest, DropTableRequest, FormatCapability, LakeCatalog, LakeFormat,
-    LakeFormatError, LakeFormatKind, LakeFormatResult, LakeTable, LakeTablePlanner, ReadPlan,
-    ReadPlanRequest, ScanAuthority, TableAlteration, WriteMode, WritePlan, WritePlanRequest,
+    AlterTableRequest, CatalogConfig, CatalogLoader, ChangeReadPlanRequest, CreateDatabaseRequest,
+    CreateTableRequest, DropDatabaseRequest, DropTableRequest, FormatCapability, LakeCatalog,
+    LakeFormat, LakeFormatError, LakeFormatKind, LakeFormatResult, LakeTable, LakeTablePlanner,
+    ReadPlan, ReadPlanRequest, ScanAuthority, TableAlteration, WriteMode, WritePlan,
+    WritePlanRequest,
 };
 use paimon::catalog::{Catalog, Identifier};
 use paimon::spec::{RowKind as PaimonRowKind, Schema, SchemaChange, VALUE_KIND_FIELD_NAME};
@@ -47,6 +48,24 @@ const PAIMON_CAPABILITIES: &[FormatCapability] = &[
     FormatCapability::Append,
     FormatCapability::CatalogCommit,
 ];
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PaimonCatalogLoader;
+
+#[async_trait]
+impl CatalogLoader for PaimonCatalogLoader {
+    fn format_name(&self) -> &str {
+        "paimon"
+    }
+
+    async fn load(&self, config: &CatalogConfig) -> LakeFormatResult<Arc<dyn LakeFormat>> {
+        let options = Options::from_map(config.properties.clone().into_iter().collect());
+        let format = PaimonFormat::from_options(options)
+            .await
+            .map_err(|error| LakeFormatError::Catalog(error.to_string()))?;
+        Ok(Arc::new(format))
+    }
+}
 
 #[derive(Clone)]
 pub struct PaimonFormat {
@@ -76,7 +95,7 @@ impl PaimonFormat {
             .catalog
             .get_table(&identifier)
             .await
-            .map_err(catalog_error)?;
+            .map_err(table_catalog_error)?;
         table_metadata(table, table_path).await
     }
 }
@@ -165,6 +184,17 @@ impl LakeCatalog for PaimonFormat {
     async fn drop_database(&self, request: DropDatabaseRequest) -> LakeFormatResult<()> {
         self.catalog
             .drop_database(&request.database, request.if_exists, request.cascade)
+            .await
+            .map_err(catalog_error)
+    }
+
+    async fn list_databases(&self) -> LakeFormatResult<Vec<String>> {
+        self.catalog.list_databases().await.map_err(catalog_error)
+    }
+
+    async fn list_tables(&self, database: &str) -> LakeFormatResult<Vec<String>> {
+        self.catalog
+            .list_tables(database)
             .await
             .map_err(catalog_error)
     }
@@ -562,6 +592,15 @@ fn catalog_error(error: impl std::fmt::Display) -> LakeFormatError {
     LakeFormatError::Catalog(error.to_string())
 }
 
+fn table_catalog_error(error: paimon::Error) -> LakeFormatError {
+    match &error {
+        paimon::Error::TableNotExist { full_name } => {
+            LakeFormatError::TableNotFound(full_name.clone())
+        }
+        _ => LakeFormatError::Catalog(error.to_string()),
+    }
+}
+
 fn planning_error(error: impl std::fmt::Display) -> LakeFormatError {
     LakeFormatError::Planning(datafusion::error::DataFusionError::Plan(error.to_string()))
 }
@@ -570,7 +609,13 @@ fn planning_error(error: impl std::fmt::Display) -> LakeFormatError {
 mod tests {
     use std::sync::Arc;
 
+    use datafusion::arrow::array::{Array, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::prelude::SessionContext;
+    use dynamic_lake_client::{InProcessPipelineClient, PipelineClient};
+    use dynamic_lake_format::{CatalogLoaderRegistry, CatalogManager, Namespace};
+    use dynamic_lake_metastore_redb::RedbMetastoreFactory;
 
     use super::*;
 
@@ -627,7 +672,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn runs_catalog_ddl_through_format_trait() -> LakeFormatResult<()> {
         let directory = tempfile::tempdir().map_err(catalog_error)?;
         let mut options = Options::new();
@@ -663,6 +708,138 @@ mod tests {
         assert_eq!(metadata.format(), &LakeFormatKind::Paimon);
         assert_eq!(metadata.schema().fields().len(), 2);
         assert_eq!(metadata.latest_version(), None);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loads_catalog_from_format_neutral_config() -> LakeFormatResult<()> {
+        let directory = tempfile::tempdir().map_err(catalog_error)?;
+        let config = CatalogConfig::new("lake", "paimon").with_property(
+            "warehouse",
+            directory
+                .path()
+                .join("warehouse")
+                .to_string_lossy()
+                .to_string(),
+        );
+        let loaders = CatalogLoaderRegistry::new().register(Arc::new(PaimonCatalogLoader));
+        let manager = CatalogManager::load(&loaders, &[config], "lake").await?;
+
+        assert_eq!(manager.default_catalog(), "lake");
+        assert!(manager.format("lake").is_some());
+
+        let object = manager.resolve_object(&[
+            "lake".to_string(),
+            "tenant".to_string(),
+            "analytics".to_string(),
+            "orders".to_string(),
+        ])?;
+        assert_eq!(object.catalog(), "lake");
+        assert_eq!(object.namespace().to_string(), "tenant.analytics");
+        assert_eq!(object.table(), "orders");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sql_reads_catalog_tables_without_snapshot_registration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let config = CatalogConfig::new("lake", "paimon").with_property(
+            "warehouse",
+            directory
+                .path()
+                .join("warehouse")
+                .to_string_lossy()
+                .to_string(),
+        );
+        let loaders = CatalogLoaderRegistry::new().register(Arc::new(PaimonCatalogLoader));
+        let backend = InProcessPipelineClient::open_with_catalogs(
+            SessionContext::new(),
+            &loaders,
+            std::slice::from_ref(&config),
+            "lake",
+            directory.path().join("metadata.redb"),
+            &RedbMetastoreFactory,
+        )
+        .await?;
+        let catalogs = Arc::clone(
+            backend
+                .catalogs()
+                .expect("catalog manager should be configured"),
+        );
+        let client = PipelineClient::new(Arc::new(backend));
+        client
+            .create_database(
+                "lake",
+                CreateDatabaseRequest {
+                    database: "analytics".to_string(),
+                    properties: Vec::new(),
+                    if_not_exists: false,
+                },
+            )
+            .await?;
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let table: TableIdentifier = "lake.analytics.items".parse()?;
+        client
+            .create_table(CreateTableRequest {
+                table: table.clone(),
+                schema: Arc::clone(&schema),
+                partition_by: Vec::new(),
+                primary_key: vec!["id".to_string()],
+                properties: vec![(table_options::BUCKET.to_string(), "1".to_string())],
+                comment: None,
+                ignore_if_exists: false,
+            })
+            .await?;
+        let writer = paimon::CatalogFactory::create(Options::from_map(
+            config.properties.clone().into_iter().collect(),
+        ))
+        .await?;
+        let writer_table = writer
+            .get_table(&Identifier::new("analytics", "items"))
+            .await?;
+        let builder = writer_table.new_write_builder();
+        let mut write = builder.new_write()?;
+        write
+            .write_arrow_batch(&RecordBatch::try_new(
+                schema,
+                vec![Arc::new(Int64Array::from(vec![1_i64, 2, 3]))],
+            )?)
+            .await?;
+        let messages = write.prepare_commit().await?;
+        builder.new_commit().commit(messages).await?;
+
+        let batches = client
+            .query_sql("SELECT id FROM lake.analytics.items")
+            .await?;
+        let values = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id is Int64")
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, [1, 2, 3]);
+        assert_eq!(
+            catalogs.list_namespaces("lake").await?,
+            [Namespace::try_new(["analytics".to_string()])?]
+        );
+        assert_eq!(
+            catalogs
+                .list_tables("lake", &Namespace::try_new(["analytics".to_string()])?,)
+                .await?,
+            vec!["items".to_string()]
+        );
         Ok(())
     }
 }

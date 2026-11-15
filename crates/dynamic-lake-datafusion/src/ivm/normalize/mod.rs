@@ -16,7 +16,7 @@ use dynamic_lake_format::LakeFormatRegistry;
 use crate::ivm::error::IvmError;
 use crate::ivm::ojv::{OjvAnalysis, OjvAnalyzer, OjvMultiJoin, project_output_for_ojv};
 
-use super::plan_utils::table_identifier;
+use super::plan_utils::table_scan_identifier;
 
 pub use hash::{IvmSha1, ivm_sha1, ivm_sha1_expr, register_ivm_functions};
 pub use row_id::{
@@ -130,7 +130,7 @@ impl IvmNormalizer {
         {
             vec![ROW_ID_COLUMN.to_string()]
         } else {
-            let table = table_identifier(&scan.table_name)?;
+            let table = table_scan_identifier(&scan)?;
             let catalog = table.parts().first().ok_or_else(|| {
                 IvmError::SourceMetadata(format!("table `{table}` has no catalog"))
             })?;

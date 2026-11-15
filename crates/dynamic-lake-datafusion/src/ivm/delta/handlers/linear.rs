@@ -7,11 +7,10 @@ use datafusion::logical_expr::{Expr, LogicalPlan};
 
 use crate::ivm::error::IvmError;
 use crate::ivm::normalize::ROW_ID_COLUMN;
-use crate::ivm::plan_utils::table_identifier;
+use crate::ivm::plan_utils::table_scan_identifier;
 
 use super::super::IvmDeltaRewriter;
 use super::super::scan::IvmScanNode;
-use super::super::scope::is_changed_table;
 
 pub(crate) struct LinearDeltaHandler;
 
@@ -22,10 +21,10 @@ impl LinearDeltaHandler {
         rewriter: &IvmDeltaRewriter<'_>,
     ) -> Result<Option<LogicalPlan>, IvmError> {
         let refresh = rewriter.context().refresh;
-        if !is_changed_table(&scan.table_name, refresh.changed_table()) {
+        let table = table_scan_identifier(scan)?;
+        if table != *refresh.changed_table() {
             return Ok(None);
         }
-        let table = table_identifier(&scan.table_name)?;
         let interval = refresh.interval_for(&table).ok_or(IvmError::MissingDelta)?;
         if !interval.has_changes() {
             return Ok(None);

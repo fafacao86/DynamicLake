@@ -5,16 +5,17 @@ use std::time::Instant;
 
 use datafusion::arrow::array::{Array, Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion::catalog::{CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::prelude::SessionContext;
 use dynamic_lake_client::{InProcessPipelineClient, PipelineClient};
-use dynamic_lake_core::{PipelineError, TableIdentifier};
-use dynamic_lake_format::{CreateDatabaseRequest, CreateTableRequest, LakeFormatRegistry};
+use dynamic_lake_core::TableIdentifier;
+use dynamic_lake_format::{
+    CatalogConfig, CatalogLoaderRegistry, CreateDatabaseRequest, CreateTableRequest,
+};
 use dynamic_lake_metastore_redb::RedbMetastoreFactory;
-use dynamic_lake_paimon::{PaimonFormat, table_options};
-use paimon::Options;
+use dynamic_lake_paimon::{PaimonCatalogLoader, table_options};
+use paimon::{Catalog, CatalogFactory, Options};
 
-use crate::tools::{tpch_dataset::tpch_dataset, write_rows};
+use crate::tools::{tpch_dataset::tpch_dataset, write_paimon_rows};
 
 const OJV_SQL: &str = include_str!("../../sql/ojv.sql");
 const DOWNSTREAM_SQL: &str = include_str!("../../sql/ojv_downstream.sql");
@@ -26,27 +27,27 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
     let dataset = tpch_dataset(row_count, change_count)?;
 
     let warehouse = tempfile::tempdir()?;
-    let mut options = Options::new();
-    options.set(
+    let config = CatalogConfig::new("paimon", "paimon").with_property(
         "warehouse",
         warehouse.path().join("warehouse").to_string_lossy(),
     );
-    let format = Arc::new(PaimonFormat::from_options(options).await?);
-    let registry = LakeFormatRegistry::new().register("paimon", format.clone());
+    let writer_catalog: Arc<dyn Catalog> = CatalogFactory::create(Options::from_map(
+        config.properties.clone().into_iter().collect(),
+    ))
+    .await?;
+    let loaders = CatalogLoaderRegistry::new().register(Arc::new(PaimonCatalogLoader));
     let session = SessionContext::new();
-    let catalog = Arc::new(MemoryCatalogProvider::new());
-    catalog.register_schema("analytics", Arc::new(MemorySchemaProvider::new()))?;
-    session.register_catalog("paimon", catalog);
     let metadata_path = warehouse.path().join("metadata.redb");
-    let client = PipelineClient::new(Arc::new(
-        InProcessPipelineClient::new(
-            session.clone(),
-            registry.clone(),
-            &metadata_path,
-            &RedbMetastoreFactory,
-        )
-        .await?,
-    ));
+    let backend = InProcessPipelineClient::open_with_catalogs(
+        session.clone(),
+        &loaders,
+        std::slice::from_ref(&config),
+        "paimon",
+        &metadata_path,
+        &RedbMetastoreFactory,
+    )
+    .await?;
+    let client = PipelineClient::new(Arc::new(backend));
 
     client
         .create_database(
@@ -93,25 +94,15 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
 
     let a: TableIdentifier = "paimon.analytics.a".parse()?;
     let b: TableIdentifier = "paimon.analytics.b".parse()?;
-    write_rows(&client, &a, dataset.customers, &a_schema).await?;
-    write_rows(&client, &b, dataset.initial_orders, &b_schema).await?;
-    client.register_table_snapshot(&a).await?;
-    client.register_table_snapshot(&b).await?;
+    write_paimon_rows(&writer_catalog, &a, dataset.customers, &a_schema).await?;
+    write_paimon_rows(&writer_catalog, &b, dataset.initial_orders, &b_schema).await?;
 
     let view: TableIdentifier = "paimon.analytics.mv".parse()?;
     client
         .materialized_view(view.to_string(), OJV_SQL)
         .create()
         .await?;
-    assert!(
-        matches!(
-            client.append_batches(&view, Vec::new()).await,
-            Err(PipelineError::Invalid(_))
-        ),
-        "client writes to a materialized view must be rejected"
-    );
     client.trigger_incremental_refresh().await?;
-    client.register_table_snapshot(&view).await?;
 
     let downstream: TableIdentifier = "paimon.analytics.mv_downstream".parse()?;
     client
@@ -119,7 +110,6 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
         .create()
         .await?;
     client.trigger_incremental_refresh().await?;
-    client.register_table_snapshot(&downstream).await?;
     let third: TableIdentifier = "paimon.analytics.mv_third".parse()?;
     client
         .materialized_view(third.to_string(), THIRD_SQL)
@@ -129,7 +119,7 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
     let downstream_before = visible_rows(client.query_sql(DOWNSTREAM_SQL).await?)?;
 
     let before = visible_rows(client.query_sql(OJV_SQL).await?)?;
-    write_rows(&client, &b, dataset.new_orders, &b_schema).await?;
+    write_paimon_rows(&writer_catalog, &b, dataset.new_orders, &b_schema).await?;
     let upstream_version = client.latest_version(&view).await?;
     let downstream_version = client.latest_version(&downstream).await?;
     let third_version = client.latest_version(&third).await?;
@@ -167,11 +157,9 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
         refreshed_third_version
     );
     let started = Instant::now();
-    client.register_table_snapshot(&b).await?;
     let recomputed = visible_rows(client.query_sql(OJV_SQL).await?)?;
     let full_time = started.elapsed();
     assert_ne!(before, recomputed, "source append produced no view changes");
-    client.register_table_snapshot(&view).await?;
     let persisted_upstream = visible_rows(
         client
             .query_sql("SELECT id, b_id FROM paimon.analytics.mv")
@@ -186,7 +174,6 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
         downstream_before, downstream_recomputed,
         "MV-on-MV produced no changes"
     );
-    client.register_table_snapshot(&downstream).await?;
     let persisted_downstream = visible_rows(
         client
             .query_sql("SELECT id, b_id FROM paimon.analytics.mv_downstream")
@@ -196,7 +183,6 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
         persisted_downstream, downstream_recomputed,
         "persisted downstream MV differs from full recompute"
     );
-    client.register_table_snapshot(&third).await?;
     assert_eq!(
         visible_rows(
             client
@@ -207,17 +193,16 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
         "persisted third MV differs from full recompute"
     );
     drop(client);
-    let restarted = PipelineClient::new(Arc::new(
-        InProcessPipelineClient::new(session, registry, &metadata_path, &RedbMetastoreFactory)
-            .await?,
-    ));
-    assert!(
-        matches!(
-            restarted.append_batches(&view, Vec::new()).await,
-            Err(PipelineError::Invalid(_))
-        ),
-        "restarted server must still reject client writes to the MV"
-    );
+    let restarted_backend = InProcessPipelineClient::open_with_catalogs(
+        SessionContext::new(),
+        &loaders,
+        std::slice::from_ref(&config),
+        "paimon",
+        &metadata_path,
+        &RedbMetastoreFactory,
+    )
+    .await?;
+    let restarted = PipelineClient::new(Arc::new(restarted_backend));
     restarted.trigger_incremental_refresh().await?;
     assert_eq!(
         restarted.latest_version(&view).await?,
@@ -246,9 +231,6 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
         restarted.latest_version(&third).await? > refreshed_third_version,
         "full refresh did not propagate through the third MV"
     );
-    restarted.register_table_snapshot(&view).await?;
-    restarted.register_table_snapshot(&downstream).await?;
-    restarted.register_table_snapshot(&third).await?;
     assert_eq!(
         visible_rows(
             restarted

@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use datafusion::common::{Column, DFSchema, TableReference};
+use datafusion::datasource::default_table_source::DefaultTableSource;
 use datafusion::error::Result;
-use datafusion::logical_expr::logical_plan::Projection;
+use datafusion::logical_expr::logical_plan::{Projection, TableScan};
 use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
 use dynamic_lake_core::TableIdentifier;
+use dynamic_lake_format::DynamicLakeTableProvider;
 
 pub(super) fn project_plan(input: LogicalPlan, exprs: Vec<Expr>) -> Result<LogicalPlan> {
     let fields = exprs
@@ -37,6 +39,17 @@ pub(super) fn reference_parts(reference: &TableReference) -> Vec<String> {
 pub(super) fn table_identifier(reference: &TableReference) -> Result<TableIdentifier> {
     TableIdentifier::try_new(reference_parts(reference))
         .map_err(|error| datafusion::error::DataFusionError::Plan(error.to_string()))
+}
+
+pub(super) fn table_scan_identifier(scan: &TableScan) -> Result<TableIdentifier> {
+    if let Some(source) = scan.source.downcast_ref::<DefaultTableSource>()
+        && let Some(provider) = source
+            .table_provider
+            .downcast_ref::<DynamicLakeTableProvider>()
+    {
+        return Ok(provider.table_identifier().clone());
+    }
+    table_identifier(&scan.table_name)
 }
 
 pub(super) fn resolve_column(plan: &LogicalPlan, source: &Column) -> Option<Column> {
