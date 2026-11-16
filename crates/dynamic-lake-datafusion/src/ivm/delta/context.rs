@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use dynamic_lake_core::{IncrementInterval, TableIdentifier};
 
+use crate::ivm::cte::CteContext;
 use crate::ivm::error::IvmError;
 use crate::ivm::ojv::OjvAnalysis;
 
@@ -46,6 +47,7 @@ pub(super) struct IvmDeltaRewriteContext<'a> {
     pub(super) analysis: &'a OjvAnalysis,
     pub(super) scope: &'a IvmDeltaRewriteScope,
     pub(super) snapshots: &'a IvmSnapshotPlanner<'a>,
+    pub(super) cte: &'a CteContext,
 }
 
 impl IvmDeltaRewriteContext<'_> {

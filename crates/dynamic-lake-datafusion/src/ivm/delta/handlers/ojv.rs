@@ -5,7 +5,7 @@ use datafusion::common::{Column, ScalarValue};
 use datafusion::logical_expr::logical_plan::{Filter, Sort, Union};
 use datafusion::logical_expr::{Expr, LogicalPlan, SortExpr, lit};
 
-use crate::ivm::cte::cte_ref;
+use crate::ivm::cte::CteContext;
 use crate::ivm::error::IvmError;
 use crate::ivm::normalize::{DeltaRowKind, ROW_KIND_COLUMN};
 use crate::ivm::ojv::{OjvInputId, OjvSecondaryDeltaPlanner, PrimaryDeltaPlanner};
@@ -55,14 +55,22 @@ impl OjvDeltaHandler {
             };
             rewritten_inputs.insert(input.id, plan);
         }
-        let primary =
-            cte_ref(PrimaryDeltaPlanner.plan(multi_join, changed_input, &rewritten_inputs)?)?;
+        let primary = context.cte.cte_ref(PrimaryDeltaPlanner.plan(
+            multi_join,
+            changed_input,
+            &rewritten_inputs,
+        )?)?;
         let secondary = OjvSecondaryDeltaPlanner::new(context.analysis, multi_join, changed_input)?;
         if !secondary.needs_secondary() {
             return Ok(Some(self.plan_primary_only(primary)?));
         }
         let before_view = context.snapshots.before(join_root)?;
-        Ok(Some(self.plan_apply(primary, &secondary, &before_view)?))
+        Ok(Some(self.plan_apply(
+            primary,
+            &secondary,
+            &before_view,
+            context.cte,
+        )?))
     }
 
     fn plan_primary_only(&self, primary: LogicalPlan) -> Result<LogicalPlan, IvmError> {
@@ -77,6 +85,7 @@ impl OjvDeltaHandler {
         primary: LogicalPlan,
         secondary: &OjvSecondaryDeltaPlanner<'_>,
         before_view: &LogicalPlan,
+        cte: &CteContext,
     ) -> Result<LogicalPlan, IvmError> {
         let primary_delete = filter_row_kind(&primary, DeltaRowKind::Negative)?;
         let primary_insert = filter_row_kind(&primary, DeltaRowKind::Positive)?;
@@ -84,7 +93,7 @@ impl OjvDeltaHandler {
         // V1 is the view after applying the primary delta. The secondary
         // planner uses it to find removed and newly created orphan rows.
         let applied_view =
-            cte_ref(secondary.apply_primary(before_view, &primary_delete, &primary_insert)?)?;
+            cte.cte_ref(secondary.apply_primary(before_view, &primary_delete, &primary_insert)?)?;
         let secondary_delete = secondary.ceased_orphans(&primary_insert, &applied_view)?;
         let secondary_insert = secondary.new_orphans(&primary_delete, &applied_view)?;
         branches.push(canonical_branch(

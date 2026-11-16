@@ -17,6 +17,7 @@ paimon = { path = "../../third-party/paimon-rust/crates/paimon", default-feature
 tempfile = "3"
 tokio.workspace = true
 tpchgen = "3.0.0"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [lints]
 workspace = true

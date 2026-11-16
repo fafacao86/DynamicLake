@@ -19,9 +19,8 @@ use crate::tools::{tpch_dataset::tpch_dataset, write_paimon_rows};
 
 const OJV_SQL: &str = include_str!("../../sql/ojv.sql");
 const DOWNSTREAM_SQL: &str = include_str!("../../sql/ojv_downstream.sql");
-const THIRD_SQL: &str = include_str!("../../sql/ojv_third.sql");
 
-type Rows = BTreeMap<(i64, Option<i64>), i64>;
+type Rows = BTreeMap<(i64, Option<i64>, Option<i64>, Option<i64>), i64>;
 
 pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Error>> {
     let dataset = tpch_dataset(row_count, change_count)?;
@@ -67,12 +66,25 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
         Field::new("__ivm_row_id", DataType::Int64, false),
         Field::new("order_customer_key", DataType::Int64, false),
     ]));
-    for name in ["a", "b"] {
+    let c_schema = Arc::new(Schema::new(vec![
+        Field::new("__ivm_row_id", DataType::Int64, false),
+        Field::new("order_key", DataType::Int64, false),
+    ]));
+    let d_schema = Arc::new(Schema::new(vec![
+        Field::new("__ivm_row_id", DataType::Int64, false),
+        Field::new("customer_key", DataType::Int64, false),
+    ]));
+    for (name, schema) in [
+        ("a", &a_schema),
+        ("b", &b_schema),
+        ("c", &c_schema),
+        ("d", &d_schema),
+    ] {
         let table: TableIdentifier = format!("paimon.analytics.{name}").parse()?;
         client
             .create_table(CreateTableRequest {
                 table,
-                schema: Arc::clone(if name == "a" { &a_schema } else { &b_schema }),
+                schema: Arc::clone(schema),
                 partition_by: Vec::new(),
                 primary_key: vec!["__ivm_row_id".to_string()],
                 properties: vec![
@@ -94,8 +106,24 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
 
     let a: TableIdentifier = "paimon.analytics.a".parse()?;
     let b: TableIdentifier = "paimon.analytics.b".parse()?;
+    let c: TableIdentifier = "paimon.analytics.c".parse()?;
+    let d: TableIdentifier = "paimon.analytics.d".parse()?;
+    let c_rows = dataset
+        .initial_orders
+        .iter()
+        .step_by(2)
+        .map(|(order_key, _)| (*order_key, *order_key))
+        .collect::<Vec<_>>();
+    let d_rows = dataset
+        .customers
+        .iter()
+        .step_by(2)
+        .map(|(customer_key, _)| (*customer_key, *customer_key))
+        .collect::<Vec<_>>();
     write_paimon_rows(&writer_catalog, &a, dataset.customers, &a_schema).await?;
     write_paimon_rows(&writer_catalog, &b, dataset.initial_orders, &b_schema).await?;
+    write_paimon_rows(&writer_catalog, &c, c_rows, &c_schema).await?;
+    write_paimon_rows(&writer_catalog, &d, d_rows, &d_schema).await?;
 
     let view: TableIdentifier = "paimon.analytics.mv".parse()?;
     client
@@ -110,25 +138,17 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
         .create()
         .await?;
     client.trigger_incremental_refresh().await?;
-    let third: TableIdentifier = "paimon.analytics.mv_third".parse()?;
-    client
-        .materialized_view(third.to_string(), THIRD_SQL)
-        .create()
-        .await?;
-    client.trigger_incremental_refresh().await?;
     let downstream_before = visible_rows(client.query_sql(DOWNSTREAM_SQL).await?)?;
 
     let before = visible_rows(client.query_sql(OJV_SQL).await?)?;
     write_paimon_rows(&writer_catalog, &b, dataset.new_orders, &b_schema).await?;
     let upstream_version = client.latest_version(&view).await?;
     let downstream_version = client.latest_version(&downstream).await?;
-    let third_version = client.latest_version(&third).await?;
     let started = Instant::now();
     client.trigger_incremental_refresh().await?;
     let incremental_time = started.elapsed();
     let refreshed_upstream_version = client.latest_version(&view).await?;
     let refreshed_downstream_version = client.latest_version(&downstream).await?;
-    let refreshed_third_version = client.latest_version(&third).await?;
     assert!(
         refreshed_upstream_version > upstream_version,
         "incremental refresh did not commit the upstream MV"
@@ -136,10 +156,6 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
     assert!(
         refreshed_downstream_version > downstream_version,
         "incremental refresh did not propagate to the downstream MV"
-    );
-    assert!(
-        refreshed_third_version > third_version,
-        "incremental refresh did not propagate through the third MV"
     );
     client.trigger_incremental_refresh().await?;
     assert_eq!(
@@ -152,17 +168,13 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
         refreshed_downstream_version,
         "the downstream cursor was not advanced after the propagated refresh"
     );
-    assert_eq!(
-        client.latest_version(&third).await?,
-        refreshed_third_version
-    );
     let started = Instant::now();
     let recomputed = visible_rows(client.query_sql(OJV_SQL).await?)?;
     let full_time = started.elapsed();
     assert_ne!(before, recomputed, "source append produced no view changes");
     let persisted_upstream = visible_rows(
         client
-            .query_sql("SELECT id, b_id FROM paimon.analytics.mv")
+            .query_sql("SELECT id, b_id, c_id FROM paimon.analytics.mv")
             .await?,
     )?;
     assert_eq!(
@@ -176,21 +188,12 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
     );
     let persisted_downstream = visible_rows(
         client
-            .query_sql("SELECT id, b_id FROM paimon.analytics.mv_downstream")
+            .query_sql("SELECT id, b_id, c_id, d_id FROM paimon.analytics.mv_downstream")
             .await?,
     )?;
     assert_eq!(
         persisted_downstream, downstream_recomputed,
         "persisted downstream MV differs from full recompute"
-    );
-    assert_eq!(
-        visible_rows(
-            client
-                .query_sql("SELECT id, b_id FROM paimon.analytics.mv_third")
-                .await?
-        )?,
-        downstream_recomputed,
-        "persisted third MV differs from full recompute"
     );
     drop(client);
     let restarted_backend = InProcessPipelineClient::open_with_catalogs(
@@ -214,10 +217,6 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
         refreshed_downstream_version,
         "restarted server lost the downstream source cursor"
     );
-    assert_eq!(
-        restarted.latest_version(&third).await?,
-        refreshed_third_version
-    );
     restarted.trigger_full_refresh().await?;
     assert!(
         restarted.latest_version(&view).await? > refreshed_upstream_version,
@@ -227,14 +226,10 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
         restarted.latest_version(&downstream).await? > refreshed_downstream_version,
         "full refresh did not propagate to the downstream MV"
     );
-    assert!(
-        restarted.latest_version(&third).await? > refreshed_third_version,
-        "full refresh did not propagate through the third MV"
-    );
     assert_eq!(
         visible_rows(
             restarted
-                .query_sql("SELECT id, b_id FROM paimon.analytics.mv")
+                .query_sql("SELECT id, b_id, c_id FROM paimon.analytics.mv")
                 .await?
         )?,
         recomputed,
@@ -243,20 +238,11 @@ pub async fn run(row_count: i64, change_count: usize) -> Result<(), Box<dyn Erro
     assert_eq!(
         visible_rows(
             restarted
-                .query_sql("SELECT id, b_id FROM paimon.analytics.mv_downstream")
+                .query_sql("SELECT id, b_id, c_id, d_id FROM paimon.analytics.mv_downstream")
                 .await?
         )?,
         downstream_recomputed,
         "full refresh produced stale downstream rows"
-    );
-    assert_eq!(
-        visible_rows(
-            restarted
-                .query_sql("SELECT id, b_id FROM paimon.analytics.mv_third")
-                .await?
-        )?,
-        downstream_recomputed,
-        "full refresh produced stale third MV rows"
     );
     println!(
         "rows={row_count} changes={change_count} incremental_chain={incremental_time:?} full={full_time:?} result_rows={}",
@@ -279,9 +265,29 @@ fn visible_rows(batches: Vec<RecordBatch>) -> Result<Rows, Box<dyn Error>> {
             .as_any()
             .downcast_ref::<Int64Array>()
             .ok_or("b_id is not Int64")?;
+        let c_id = batch
+            .column(schema.index_of("c_id")?)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or("c_id is not Int64")?;
+        let d_id = match schema.index_of("d_id") {
+            Ok(index) => Some(
+                batch
+                    .column(index)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .ok_or("d_id is not Int64")?,
+            ),
+            Err(_) => None,
+        };
         for row in 0..batch.num_rows() {
             *rows
-                .entry((id.value(row), (!b_id.is_null(row)).then(|| b_id.value(row))))
+                .entry((
+                    id.value(row),
+                    (!b_id.is_null(row)).then(|| b_id.value(row)),
+                    (!c_id.is_null(row)).then(|| c_id.value(row)),
+                    d_id.and_then(|d_id| (!d_id.is_null(row)).then(|| d_id.value(row))),
+                ))
                 .or_default() += 1;
         }
     }

@@ -1,12 +1,18 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
+use async_trait::async_trait;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::catalog::Session;
+use datafusion::common::Column;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchemaRef};
-use datafusion::datasource::MemTable;
+use datafusion::datasource::default_table_source::DefaultTableSource;
+use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::TaskContext;
@@ -14,8 +20,8 @@ use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::logical_expr::logical_plan::Extension;
-use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion::logical_expr::logical_plan::TableScanBuilder;
+use datafusion::logical_expr::{Expr, LogicalPlan, TableType};
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::SessionContext;
 use futures::StreamExt;
@@ -24,93 +30,86 @@ use super::plan_utils::project_plan;
 
 static NEXT_CTE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Logical marker removed by CteQueryExecutor before physical planning.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CteMarkerNode {
+/// A logical scan marker replaced with a cached MemTable before physical planning.
+#[derive(Debug)]
+struct CteConsumerTable {
     id: u64,
-    input: Arc<LogicalPlan>,
-    schema: DFSchemaRef,
+    schema: SchemaRef,
 }
 
-impl PartialOrd for CteMarkerNode {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        if self.id == other.id && self != other {
-            None
-        } else {
-            self.id.partial_cmp(&other.id)
-        }
+#[async_trait]
+impl TableProvider for CteConsumerTable {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
     }
-}
 
-impl UserDefinedLogicalNodeCore for CteMarkerNode {
-    fn name(&self) -> &str {
-        "SharedCte"
+    fn table_type(&self) -> TableType {
+        TableType::Temporary
     }
-    fn inputs(&self) -> Vec<&LogicalPlan> {
-        vec![self.input.as_ref()]
-    }
-    fn schema(&self) -> &DFSchemaRef {
-        &self.schema
-    }
-    fn expressions(&self) -> Vec<Expr> {
-        Vec::new()
-    }
-    fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "SharedCte: id={}", self.id)
-    }
-    fn with_exprs_and_inputs(
+
+    async fn scan(
         &self,
-        exprs: Vec<Expr>,
-        mut inputs: Vec<LogicalPlan>,
-    ) -> Result<Self> {
-        if !exprs.is_empty() || inputs.len() != 1 {
-            return Err(DataFusionError::Plan(
-                "shared CTE requires one input and no expressions".into(),
-            ));
-        }
-        let input = inputs.remove(0);
-        Ok(Self {
-            id: self.id,
-            schema: input.schema().clone(),
-            input: Arc::new(input),
-        })
+        _session: &dyn Session,
+        _projection: Option<&Vec<usize>>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Err(DataFusionError::Plan(format!(
+            "CTE consumer {} must be replaced before physical planning",
+            self.id
+        )))
     }
 }
 
-/// Mark a logical subplan for reuse while preserving its qualified output schema.
-pub fn cte_ref(input: LogicalPlan) -> Result<LogicalPlan> {
-    let id = NEXT_CTE_ID.fetch_add(1, Ordering::Relaxed);
-    let original = input.schema().columns();
-    // A shared subplan can have equal field names under different qualifiers.
-    // Give cached columns unique names, then restore the original schema.
-    let names = (0..original.len())
-        .map(|index| format!("__shared_cte_{id}_column_{index}"))
-        .collect::<Vec<_>>();
-    let renamed = project_plan(
-        input,
-        original
-            .iter()
-            .zip(&names)
-            .map(|(column, name)| Expr::Column(column.clone()).alias(name))
-            .collect(),
-    )?;
-    let marked = LogicalPlan::Extension(Extension {
-        node: Arc::new(CteMarkerNode {
+/// Query-local producer definitions. Each reference contains only its CTE ID.
+#[derive(Default)]
+pub struct CteContext {
+    producers: RefCell<BTreeMap<u64, LogicalPlan>>,
+}
+
+impl CteContext {
+    /// Register a producer and return a scan of its cached result.
+    pub fn cte_ref(&self, input: LogicalPlan) -> Result<LogicalPlan> {
+        let id = NEXT_CTE_ID.fetch_add(1, Ordering::Relaxed);
+        let original = input.schema().columns();
+        // A shared subplan can have equal field names under different qualifiers.
+        // Give cached columns unique names, then restore the original schema.
+        let names = (0..original.len())
+            .map(|index| format!("__shared_cte_{id}_column_{index}"))
+            .collect::<Vec<_>>();
+        let renamed = project_plan(
+            input,
+            original
+                .iter()
+                .zip(&names)
+                .map(|(column, name)| Expr::Column(column.clone()).alias(name))
+                .collect(),
+        )?;
+        let source = Arc::new(DefaultTableSource::new(Arc::new(CteConsumerTable {
             id,
-            schema: renamed.schema().clone(),
-            input: Arc::new(renamed),
-        }),
-    });
-    project_plan(
-        marked,
-        original
-            .into_iter()
-            .zip(names)
-            .map(|(column, name)| {
-                Expr::Column(Column::from_name(name)).alias_qualified(column.relation, column.name)
-            })
-            .collect(),
-    )
+            schema: Arc::new(renamed.schema().as_arrow().clone()),
+        })));
+        let consumer = LogicalPlan::TableScan(
+            TableScanBuilder::new(format!("__cte_consumer_{id}"), source).build()?,
+        );
+        self.producers.borrow_mut().insert(id, renamed);
+        project_plan(
+            consumer,
+            original
+                .into_iter()
+                .zip(names)
+                .map(|(column, name)| {
+                    Expr::Column(Column::from_name(name))
+                        .alias_qualified(column.relation, column.name)
+                })
+                .collect(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn producer_plans(&self) -> Vec<LogicalPlan> {
+        self.producers.borrow().values().cloned().collect()
+    }
 }
 
 struct CteDefinition {
@@ -121,50 +120,38 @@ struct CteDefinition {
 
 /// A logical query and its shared producers, ordered from dependencies to users.
 ///
-/// DataFusion 54 does not materialize and reuse CTE results for these
-/// subplans: repeated logical references would execute the producer again.
-/// We keep the producers here so the executor can evaluate each one once and
-/// substitute its cached result.
+/// Producers are evaluated once and their cached results replace consumer scans.
 /// Constructing this value does not execute any part of the query.
 pub struct CteQuery {
     result: LogicalPlan,
+    result_dependencies: BTreeSet<u64>,
     definitions: Vec<CteDefinition>,
 }
 
 impl CteQuery {
-    pub fn new(result: LogicalPlan) -> Result<Self> {
+    pub fn new(result: LogicalPlan, context: CteContext) -> Result<Self> {
         let mut pending = BTreeMap::new();
-        result.apply(|node| {
-            if let LogicalPlan::Extension(extension) = node
-                && let Some(marker) = extension.node.as_any().downcast_ref::<CteMarkerNode>()
-            {
-                if pending.contains_key(&marker.id) {
-                    return Ok(TreeNodeRecursion::Continue);
-                }
-                let producer = (*marker.input).clone();
-                let mut dependencies = BTreeSet::new();
-                producer.apply(|inner| {
-                    if let LogicalPlan::Extension(inner_extension) = inner
-                        && let Some(dependency) = inner_extension
-                            .node
-                            .as_any()
-                            .downcast_ref::<CteMarkerNode>()
-                    {
-                        dependencies.insert(dependency.id);
-                    }
-                    Ok(TreeNodeRecursion::Continue)
-                })?;
-                pending.insert(
-                    marker.id,
-                    CteDefinition {
-                        id: marker.id,
-                        producer,
-                        dependencies,
-                    },
-                );
+        let mut producers = context.producers.into_inner();
+        let result_dependencies = consumer_ids(&result)?;
+        let mut needed = result_dependencies.clone();
+        while let Some(id) = needed.pop_first() {
+            if pending.contains_key(&id) {
+                continue;
             }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
+            let producer = producers
+                .remove(&id)
+                .ok_or_else(|| DataFusionError::Plan(format!("CTE {id} has no producer")))?;
+            let dependencies = consumer_ids(&producer)?;
+            needed.extend(dependencies.iter().copied());
+            pending.insert(
+                id,
+                CteDefinition {
+                    id,
+                    producer,
+                    dependencies,
+                },
+            );
+        }
 
         let mut definitions = Vec::with_capacity(pending.len());
         let mut ready = BTreeSet::new();
@@ -179,9 +166,56 @@ impl CteQuery {
         }
         Ok(Self {
             result,
+            result_dependencies,
             definitions,
         })
     }
+}
+
+/// Pretty-print the complete CTE dependency graph and logical plans.
+struct CteQueryPrinter<'a>(&'a CteQuery);
+
+impl fmt::Display for CteQueryPrinter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "CTE dependencies (execution order):")?;
+        for definition in &self.0.definitions {
+            writeln!(
+                f,
+                "  producer {} <- {}",
+                definition.id,
+                format_dependencies(&definition.dependencies)
+            )?;
+        }
+        writeln!(
+            f,
+            "  result <- {}",
+            format_dependencies(&self.0.result_dependencies)
+        )?;
+        writeln!(f, "CTE logical plans:")?;
+        for definition in &self.0.definitions {
+            writeln!(f, "  producer {}:", definition.id)?;
+            write_indented_plan(f, &definition.producer)?;
+        }
+        writeln!(f, "  result:")?;
+        write_indented_plan(f, &self.0.result)
+    }
+}
+
+fn format_dependencies(ids: &BTreeSet<u64>) -> String {
+    if ids.is_empty() {
+        return "source".to_owned();
+    }
+    ids.iter()
+        .map(|id| format!("producer {id}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn write_indented_plan(f: &mut fmt::Formatter<'_>, plan: &LogicalPlan) -> fmt::Result {
+    for line in plan.display_indent().to_string().lines() {
+        writeln!(f, "    {line}")?;
+    }
+    Ok(())
 }
 
 pub struct QueryExecutionResult {
@@ -264,6 +298,8 @@ impl<'a> CteQueryExecutor<'a> {
     }
 
     pub async fn execute(&self, query: &CteQuery) -> Result<QueryExecutionResult> {
+        let started = Instant::now();
+        eprintln!("[cte] {}", CteQueryPrinter(query));
         let tracked = TrackedExecution::new(self.session)?;
         let mut cached = BTreeMap::new();
         let mut reservations = Vec::new();
@@ -275,12 +311,21 @@ impl<'a> CteQueryExecutor<'a> {
         //
         // All stages use one pool so peak memory spans the whole query.
         for definition in &query.definitions {
+            let stage_started = Instant::now();
             let producer = replace_refs(definition.producer.clone(), &cached)?;
             let execution = self.session.state().create_physical_plan(&producer).await?;
             let schema = execution.schema();
             let (batches, reservation) = tracked
                 .collect(execution, format!("cte-{}", definition.id))
                 .await?;
+            eprintln!(
+                "[cte] producer {} complete: batches={}, rows={}, cached_bytes={}, elapsed_ms={}",
+                definition.id,
+                batches.len(),
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                reservation.size(),
+                stage_started.elapsed().as_millis()
+            );
             let table = Arc::new(MemTable::try_new(schema, vec![batches])?);
             let plan = self.session.read_table(table)?.into_unoptimized_plan();
             cached.insert(definition.id, plan);
@@ -288,9 +333,24 @@ impl<'a> CteQueryExecutor<'a> {
         }
         let result = replace_refs(query.result.clone(), &cached)?;
         let execution = self.session.state().create_physical_plan(&result).await?;
-        let (batches, _result_reservation) =
+        let (batches, result_reservation) =
             tracked.collect(execution, "cte-result".to_owned()).await?;
         let peak_memory_bytes = tracked.pool.peak();
+        eprintln!(
+            "[cte] complete: producers={}, batches={}, rows={}, result_bytes={}, cached_bytes={}, peak_memory_bytes={} ({:.2} MiB), elapsed_ms={}",
+            query.definitions.len(),
+            batches.len(),
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            result_reservation.size(),
+            reservations
+                .iter()
+                .map(MemoryReservation::size)
+                .sum::<usize>(),
+            peak_memory_bytes,
+            peak_memory_bytes as f64 / (1024.0 * 1024.0),
+            started.elapsed().as_millis()
+        );
+        eprintln!();
         Ok(QueryExecutionResult {
             batches,
             peak_memory_bytes,
@@ -320,19 +380,41 @@ async fn collect_tracked(
 
 fn replace_refs(plan: LogicalPlan, cached: &BTreeMap<u64, LogicalPlan>) -> Result<LogicalPlan> {
     plan.transform_up(|node| match node {
-        LogicalPlan::Extension(extension) => {
-            if let Some(marker) = extension.node.as_any().downcast_ref::<CteMarkerNode>() {
-                let source = cached.get(&marker.id).ok_or_else(|| {
-                    DataFusionError::Plan(format!("CTE {} was not cached", marker.id))
-                })?;
+        LogicalPlan::TableScan(scan) => {
+            if let Some(id) = consumer_id(&scan) {
+                let source = cached
+                    .get(&id)
+                    .ok_or_else(|| DataFusionError::Plan(format!("CTE {id} was not cached")))?;
                 Ok(Transformed::yes(source.clone()))
             } else {
-                Ok(Transformed::no(LogicalPlan::Extension(extension)))
+                Ok(Transformed::no(LogicalPlan::TableScan(scan)))
             }
         }
         other => Ok(Transformed::no(other)),
     })
     .map(|transformed| transformed.data)
+}
+
+fn consumer_id(scan: &datafusion::logical_expr::logical_plan::TableScan) -> Option<u64> {
+    scan.source
+        .as_ref()
+        .downcast_ref::<DefaultTableSource>()?
+        .table_provider
+        .downcast_ref::<CteConsumerTable>()
+        .map(|consumer| consumer.id)
+}
+
+fn consumer_ids(plan: &LogicalPlan) -> Result<BTreeSet<u64>> {
+    let mut ids = BTreeSet::new();
+    plan.apply(|node| {
+        if let LogicalPlan::TableScan(scan) = node
+            && let Some(id) = consumer_id(scan)
+        {
+            ids.insert(id);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(ids)
 }
 
 #[derive(Debug)]
@@ -435,15 +517,26 @@ mod tests {
             .await?
             .into_unoptimized_plan();
         let expected_schema = source.schema().clone();
-        let first = cte_ref(source)?;
+        let context = CteContext::default();
+        let first = context.cte_ref(source)?;
         assert_eq!(first.schema(), &expected_schema);
-        let second = cte_ref(first)?;
+        let second = context.cte_ref(first)?;
         assert_eq!(second.schema(), &expected_schema);
         let plan = LogicalPlan::Union(Union::try_new(vec![
             Arc::new(second.clone()),
             Arc::new(second),
         ])?);
-        let query = CteQuery::new(plan)?;
+        let query = CteQuery::new(plan, context)?;
+        assert_eq!(query.definitions.len(), 2);
+        assert!(
+            query.definitions[1]
+                .dependencies
+                .contains(&query.definitions[0].id)
+        );
+        let printed = CteQueryPrinter(&query).to_string();
+        assert!(printed.contains("CTE dependencies (execution order):"));
+        assert!(printed.contains("CTE logical plans:"));
+        assert!(printed.contains("TableScan: __cte_consumer_"));
         let result = CteQueryExecutor::new(&session).execute(&query).await?;
         assert!(result.peak_memory_bytes > 0);
         assert_eq!(

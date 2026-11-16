@@ -1,7 +1,7 @@
 use datafusion::logical_expr::LogicalPlan;
 use dynamic_lake_core::{PipelineError, PipelineResult};
 
-use crate::ivm::cte::CteQuery;
+use crate::ivm::cte::{CteContext, CteQuery};
 use crate::ivm::error::IvmError;
 use crate::ivm::ojv::OjvAnalyzer;
 
@@ -59,12 +59,17 @@ impl<'a> IvmDeltaRewriter<'a> {
 pub struct IvmRewriter {
     refresh: IvmRefreshContext,
     analysis: crate::ivm::ojv::OjvAnalysis,
+    cte: CteContext,
 }
 
 impl IvmRewriter {
     pub fn new(normalized: &LogicalPlan, refresh: IvmRefreshContext) -> Result<Self, IvmError> {
         let analysis = OjvAnalyzer.analyze(normalized)?;
-        Ok(Self { refresh, analysis })
+        Ok(Self {
+            refresh,
+            analysis,
+            cte: CteContext::default(),
+        })
     }
 
     pub fn rewrite_outer_join_primary(
@@ -78,6 +83,7 @@ impl IvmRewriter {
             analysis: &self.analysis,
             scope: &scope,
             snapshots: &snapshots,
+            cte: &self.cte,
         };
         IvmDeltaRewriter::new(context).rewrite(normalized)
     }
@@ -96,9 +102,9 @@ pub fn plan_incremental_view(
     else {
         return Ok(None);
     };
-    Ok(Some(CteQuery::new(delta).map_err(|error| {
-        PipelineError::Invalid(error.to_string())
-    })?))
+    Ok(Some(CteQuery::new(delta, rewriter.cte).map_err(
+        |error| PipelineError::Invalid(error.to_string()),
+    )?))
 }
 
 #[cfg(test)]
@@ -150,13 +156,24 @@ mod tests {
         sql: &str,
         changed: &str,
     ) -> Result<Option<LogicalPlan>, Box<dyn std::error::Error>> {
+        Ok(rewrite_with_producers(sql, changed)
+            .await?
+            .map(|(plan, _)| plan))
+    }
+
+    async fn rewrite_with_producers(
+        sql: &str,
+        changed: &str,
+    ) -> Result<Option<(LogicalPlan, Vec<LogicalPlan>)>, Box<dyn std::error::Error>> {
         let session = session().await?;
         let plan = session.state().create_logical_plan(sql).await?;
         let normalized = IvmNormalizer
             .normalize(plan, &dynamic_lake_format::LakeFormatRegistry::new())
             .await?;
-        Ok(IvmRewriter::new(&normalized.plan, refresh(changed))?
-            .rewrite_outer_join_primary(&normalized.plan)?)
+        let rewriter = IvmRewriter::new(&normalized.plan, refresh(changed))?;
+        Ok(rewriter
+            .rewrite_outer_join_primary(&normalized.plan)?
+            .map(|plan| (plan, rewriter.cte.producer_plans())))
     }
 
     #[tokio::test]
@@ -186,12 +203,19 @@ mod tests {
 
     #[tokio::test]
     async fn left_join_uses_snapshot_and_primary_delta() -> Result<(), Box<dyn std::error::Error>> {
-        let plan = rewrite("SELECT a_id, b_id FROM a LEFT JOIN b ON a_id = b_id", "b")
-            .await?
-            .expect("delta plan");
+        let (plan, producers) =
+            rewrite_with_producers("SELECT a_id, b_id FROM a LEFT JOIN b ON a_id = b_id", "b")
+                .await?
+                .expect("delta plan");
         let display = plan.display_indent().to_string();
-        assert!(display.contains("IvmDeltaScan"));
-        assert!(display.contains("IvmSnapshotScan"));
+        let producers = producers
+            .iter()
+            .map(|plan| plan.display_indent().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(display.contains("TableScan: __cte_consumer_"));
+        assert!(producers.contains("IvmDeltaScan"));
+        assert!(producers.contains("IvmSnapshotScan"));
         assert!(display.contains("_ivm_sha1"));
         assert!(display.contains("LeftSemi Join"));
         assert!(display.contains("LeftAnti Join"));
