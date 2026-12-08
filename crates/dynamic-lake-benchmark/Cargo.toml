@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+arrow.workspace = true
 datafusion.workspace = true
 dynamic-lake-client = { path = "../dynamic-lake-client" }
 dynamic-lake-core = { path = "../dynamic-lake-core" }
@@ -13,11 +14,15 @@ dynamic-lake-datafusion = { path = "../dynamic-lake-datafusion" }
 dynamic-lake-format = { path = "../dynamic-lake-format" }
 dynamic-lake-metastore-redb = { path = "../dynamic-lake-metastore-redb" }
 dynamic-lake-paimon = { path = "../dynamic-lake-paimon" }
+futures.workspace = true
 paimon = { path = "../../third-party/paimon-rust/crates/paimon", default-features = false, features = ["storage-fs", "storage-memory"] }
+parquet = "59.2"
+sha2.workspace = true
 tempfile = "3"
 tokio.workspace = true
 tpchgen = "3.0.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+vortex = { path = "../../third-party/vortex/vortex", features = ["files", "tokio"] }
 
 [lints]
 workspace = true
